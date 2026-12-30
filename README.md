@@ -5,9 +5,11 @@ records per-request token usage and USD cost.
 
 English | [简体中文](README.zh-CN.md)
 
-> **Status: M1 — skeleton + single upstream, non-streaming.**
-> Streaming is **not** implemented yet: `stream: true` returns `501 stream_not_supported`.
-> All current limitations are listed under [Roadmap](#roadmap) — nothing is left implicit.
+> **Status: M2a — streaming added.** The gateway now forwards SSE streams
+> frame-by-frame and meters usage from the stream itself.
+> Multi-upstream weighting, failover, quota, and the Anthropic / DashScope
+> adapters are still pending (Milestone 2b); remaining gaps are in the
+> [Roadmap](#roadmap) — nothing is left implicit.
 
 ## What works today
 
@@ -15,6 +17,15 @@ English | [简体中文](README.zh-CN.md)
   The only field rewritten on the way out is `model` (client alias → upstream model);
   everything else is forwarded byte-for-byte, and the upstream response body is
   returned as-is.
+- **Streaming (SSE).** `stream: true` streams frames to the client as they arrive
+  (`http.Flusher` per frame, no buffering). The gateway auto-injects
+  `stream_options.include_usage` so it can read the final usage frame; it appends a
+  terminating `[DONE]` if the upstream omits it. `ttfb_ms` is recorded alongside
+  `total_ms`.
+- **Honest stream accounting.** If the client disconnects mid-stream the request is
+  saved as `incomplete` with the cost consumed so far; if the upstream breaks after
+  bytes are already sent, an in-stream `data: {"error":...}` frame is emitted and the
+  request is saved as `failed`. Neither is silently dropped.
 - **API-key auth.** Client keys are stored SHA-256 hashed — the plaintext is shown once
   at seed time and never persisted. Upstream provider keys are sealed at rest with
   AES-256-GCM.
@@ -32,9 +43,10 @@ English | [简体中文](README.zh-CN.md)
 
 | Area | Status |
 |---|---|
-| Streaming (`stream: true`) | **501 `stream_not_supported`** — Milestone 2 |
-| Multiple upstreams, weights, failover | Milestone 2 |
-| Quota / RPM enforcement | Milestone 2 |
+| Streaming (`stream: true`) | ✅ implemented (M2a) |
+| Multiple upstreams, weights, failover | Milestone 2b |
+| Quota / RPM enforcement | Milestone 2b |
+| Anthropic, DashScope adapters | Milestone 2b |
 | Trace replay, Prometheus metrics | Milestone 3 |
 | Web console (Vue 3) | Milestone 4 |
 | Admin API | not started — providers/keys are seeded from a YAML file |
@@ -75,8 +87,21 @@ counts and `cost_usd`:
 
 ```bash
 sqlite3 relaymeter.db \
-  "select model, prompt_tokens, completion_tokens, cost_usd from requests order by id desc limit 1;"
+  "select alias, prompt_tokens, completion_tokens, cost_usd from requests order by id desc limit 1;"
 ```
+
+### Stream a response
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer sk-demo-REPLACE_ME" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"chat-fast","stream":true,"messages":[{"role":"user","content":"count to 5"}]}'
+```
+
+Frames are flushed as they arrive; the final `data: [DONE]` is guaranteed.
+The `requests` row for a stream carries `stream=1`, `ttfb_ms`, `total_ms`, and
+`status` ∈ `ok` / `failed` / `incomplete` (the last two still record consumed cost).
 
 ## Layout
 
@@ -85,10 +110,10 @@ cmd/relaymeter/        main package — flag/env wiring, http server
 internal/config/       env + YAML bootstrap loading, AES key decoding
 internal/cryptoutil/   AES-GCM sealing for upstream provider keys
 internal/store/        SQLite access, hand-written SQL, migrations
-internal/provider/     OpenAI-compatible upstream adapter, error classification
+internal/provider/     OpenAI-compatible upstream adapter (complete + SSE stream)
 internal/router/       alias → provider resolution
 internal/metering/     token counting and cost calculation
-internal/proxy/        HTTP handlers: auth, routing, forwarding, persistence
+internal/proxy/        HTTP handlers: auth, routing, forwarding, SSE stream, persistence
 ```
 
 ## Stack

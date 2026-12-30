@@ -4,15 +4,21 @@
 
 [English](README.md) | 简体中文
 
-> **当前状态：M1 —— 骨架 + 单上游、非流式。**
-> 流式**尚未实现**：`stream: true` 会返回 `501 stream_not_supported`。
-> 所有现存限制都在下面的「路线图」里写明，不留隐含窟窿。
+> **当前状态：M2a —— 已支持流式。** 网关逐帧转发 SSE 流，并从流本身计量用量。
+> 多上游权重、故障转移、配额，以及 Anthropic / DashScope 适配器尚未开始（M2b）；
+> 剩余缺口都在下面的「路线图」里写明，不留隐含窟窿。
 
 ## 已经能做什么
 
 - **OpenAI 兼容透传。** `POST /v1/chat/completions` 与 `GET /v1/models`。
   出站只重写 `model` 一个字段（客户端别名 → 上游模型名），其余请求体逐字节转发，
   上游响应体原样返回。
+- **流式（SSE）。** `stream: true` 时逐帧转发给客户端（每帧 `http.Flusher`，不缓冲）。
+  网关自动补 `stream_options.include_usage` 以读到最后一帧的用量；上游若漏掉结尾的
+  `[DONE]` 会补上。同时记录 `ttfb_ms` 与 `total_ms` 的耗时分解。
+- **如实的流式记账。** 客户端中途断开 → 请求记为 `incomplete`，保留已消耗成本；
+  上游在已发出部分字节后出错 → 向流内注入一帧 `data: {"error":...}`，请求记为 `failed`。
+  两种情况都不会被悄悄丢弃。
 - **API Key 鉴权。** 客户端 key 以 SHA-256 哈希存储，明文仅在种子时刻展示一次；
   上游 provider key 用 AES-256-GCM 加密落库。
 - **别名路由。** 客户端只认模型别名，由别名解析到「provider + 上游模型」，
@@ -28,9 +34,10 @@
 
 | 能力 | 状态 |
 |---|---|
-| 流式（`stream: true`） | **501 `stream_not_supported`** —— M2 |
-| 多上游、权重、故障转移 | M2 |
-| 配额 / RPM 限流 | M2 |
+| 流式（`stream: true`） | ✅ 已实现（M2a） |
+| 多上游、权重、故障转移 | M2b |
+| 配额 / RPM 限流 | M2b |
+| Anthropic、DashScope 适配器 | M2b |
 | Trace 回放、Prometheus 指标 | M3 |
 | Web 控制台（Vue 3） | M4 |
 | Admin API | 未开始 —— provider/密钥目前用 YAML 种子文件写入 |
@@ -70,8 +77,21 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 ```bash
 sqlite3 relaymeter.db \
-  "select model, prompt_tokens, completion_tokens, cost_usd from requests order by id desc limit 1;"
+  "select alias, prompt_tokens, completion_tokens, cost_usd from requests order by id desc limit 1;"
 ```
+
+### 流式请求
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer sk-demo-REPLACE_ME" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"chat-fast","stream":true,"messages":[{"role":"user","content":"数到5"}]}'
+```
+
+帧边到边刷出，结尾一定补 `data: [DONE]`。该流式请求在 `requests` 中记为
+`stream=1`，带 `ttfb_ms`、`total_ms`，`status` ∈ `ok` / `failed` / `incomplete`
+（后两者仍记录已消耗成本）。
 
 ## 目录结构
 
@@ -80,10 +100,10 @@ cmd/relaymeter/        main 包 —— 参数/环境装配、HTTP 服务
 internal/config/       环境变量 + YAML 种子加载、AES 密钥解码
 internal/cryptoutil/   上游 provider key 的 AES-GCM 封存
 internal/store/        SQLite 访问、手写 SQL、迁移
-internal/provider/     OpenAI 兼容上游适配器、错误分类
+internal/provider/     OpenAI 兼容上游适配器（非流式 + SSE 流式）
 internal/router/       别名 → provider 解析
 internal/metering/     token 计量与成本计算
-internal/proxy/        HTTP 层：鉴权、路由、转发、落库
+internal/proxy/        HTTP 层：鉴权、路由、转发、SSE 流、落库
 ```
 
 ## 技术栈
