@@ -229,3 +229,22 @@ func TestFactorySelectsDashScope(t *testing.T) {
 		t.Error("type dashscope should yield *DashScope")
 	}
 }
+
+// TestMapDashScopeFinish locks the finish_reason translation: a tool_calls stop
+// maps to "stop" (never "tool_calls", since tools are not forwarded here), the
+// non-terminal "null" is suppressed, and length passes through.
+func TestMapDashScopeFinish(t *testing.T) {
+	cases := map[string]string{
+		"stop":       "stop",
+		"tool_calls": "stop", // must NOT surface tool_calls without deltas
+		"length":     "length",
+		"null":       "",
+		"none":       "",
+		"":           "",
+	}
+	for in, want := range cases {
+		if got := mapDashScopeFinish(in); got != want {
+			t.Errorf("mapDashScopeFinish(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

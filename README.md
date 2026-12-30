@@ -92,6 +92,7 @@ English | [简体中文](README.zh-CN.md)
 | Quota / RPM enforcement | ✅ implemented (M2b part 2) |
 | Anthropic adapter | ✅ implemented (M2b part 3) |
 | DashScope adapter | ✅ implemented (M2b part 3) |
+| Tool / function calling | openai-type upstreams only — passthrough; anthropic / dashscope return `400 unsupported_parameter` |
 | Retry with backoff | Milestone 3 |
 | Trace replay, Prometheus metrics | Milestone 3 |
 | Web console (Vue 3) | Milestone 4 |
@@ -147,7 +148,10 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 Frames are flushed as they arrive; the final `data: [DONE]` is guaranteed.
 The `requests` row for a stream carries `stream=1`, `ttfb_ms`, `total_ms`, and
-`status` ∈ `ok` / `failed` / `incomplete` (the last two still record consumed cost).
+`status` ∈ `ok` / `failed` / `incomplete` / `error`. The first three reached an
+upstream (the last two still record consumed cost); `error` marks a gateway-side
+rejection that never reached an upstream (bad auth / unknown alias / unsupported
+parameter / rate limit / over budget), with `cost_usd = 0`.
 
 ## Layout
 

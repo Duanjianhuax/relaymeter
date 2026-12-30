@@ -252,15 +252,18 @@ func dashscopeResponse(body []byte, model string) ([]byte, Usage, error) {
 
 // mapDashScopeFinish normalizes DashScope's finish_reason (which is sometimes
 // the literal string "null" for non-terminal frames) to an OpenAI value.
+//
+// tool_calls maps to "stop", not "tool_calls": the gateway rejects tool calling
+// on this adapter, so a tool_calls stop can only mean the upstream had tools it
+// was not asked for. Reporting "tool_calls" with no tool_calls deltas would leave
+// clients waiting on arguments that never arrive (same reasoning as anthropic).
 func mapDashScopeFinish(r string) string {
 	switch r {
 	case "length":
 		return "length"
-	case "tool_calls":
-		return "tool_calls"
 	case "", "null", "none":
 		return ""
-	default: // "stop" and anything else terminal
+	default: // "stop", "tool_calls", and anything else terminal
 		return "stop"
 	}
 }

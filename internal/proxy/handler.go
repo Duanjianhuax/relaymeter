@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -86,8 +87,9 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 
 // chatBody is the subset of the request we read for routing/metering.
 type chatBody struct {
-	Model  string `json:"model"`
-	Stream bool   `json:"stream"`
+	Model  string          `json:"model"`
+	Stream bool            `json:"stream"`
+	Tools  json.RawMessage `json:"tools"`
 }
 
 func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
@@ -97,22 +99,6 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	key, ok := h.auth(w, r)
 	if !ok {
 		return
-	}
-
-	// Quota gate: RPM + daily budget per key. Reject before touching upstream.
-	if h.Quota != nil {
-		if err := h.Quota.Allow(r.Context(), key); err != nil {
-			code := "rate_limited"
-			if qe, ok := err.(*quota.Error); ok && qe.Code == quota.CodeQuotaExceeded {
-				code = "quota_exceeded"
-			}
-			h.record(key, reqID, "", store.RequestRow{
-				HTTPStatus: http.StatusTooManyRequests, Status: "error", ErrorCode: code,
-				CreatedAt: start, TotalMs: elapsedMs(start, h.now()),
-			})
-			writeErr(w, http.StatusTooManyRequests, code, "quota exceeded")
-			return
-		}
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
@@ -129,24 +115,9 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "missing model")
 		return
 	}
-	if body.Stream {
-		cands, err := h.Router.Resolve(r.Context(), body.Model)
-		if errors.Is(err, router.ErrUnknownModel) {
-			h.record(key, reqID, body.Model, store.RequestRow{
-				HTTPStatus: http.StatusNotFound, Status: "error", ErrorCode: "unknown_model",
-				Stream: true, CreatedAt: start, TotalMs: elapsedMs(start, h.now()),
-			})
-			writeErr(w, http.StatusNotFound, "unknown_model", "model alias not found")
-			return
-		}
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "internal_error", "routing failed")
-			return
-		}
-		h.handleStream(w, r, key, reqID, body.Model, raw, cands, start)
-		return
-	}
 
+	// Resolve before the quota gate: parameter validation must not consume the
+	// key's RPM budget.
 	cands, err := h.Router.Resolve(r.Context(), body.Model)
 	if errors.Is(err, router.ErrUnknownModel) {
 		h.record(key, reqID, body.Model, store.RequestRow{
@@ -158,6 +129,50 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal_error", "routing failed")
+		return
+	}
+
+	// Tool calling is served only by upstreams that pass tools through verbatim.
+	// A non-empty tools array filters the candidate list so a mixed alias can
+	// never fail over onto a target that would silently drop the tool arguments.
+	// If no candidate survives, the request is a client error and must not reach
+	// any upstream.
+	if hasTools(body.Tools) {
+		supported := make([]router.Candidate, 0, len(cands))
+		for _, c := range cands {
+			if supportsTools(c.Provider.Type) {
+				supported = append(supported, c)
+			}
+		}
+		if len(supported) == 0 {
+			h.record(key, reqID, body.Model, store.RequestRow{
+				HTTPStatus: http.StatusBadRequest, Status: "error", ErrorCode: "unsupported_parameter",
+				Stream: body.Stream, CreatedAt: start, TotalMs: elapsedMs(start, h.now()),
+			})
+			writeToolUnsupported(w, cands)
+			return
+		}
+		cands = supported
+	}
+
+	// Quota gate: RPM + daily budget per key. Reject before touching upstream.
+	if h.Quota != nil {
+		if err := h.Quota.Allow(r.Context(), key); err != nil {
+			code := "rate_limited"
+			if qe, ok := err.(*quota.Error); ok && qe.Code == quota.CodeQuotaExceeded {
+				code = "quota_exceeded"
+			}
+			h.record(key, reqID, body.Model, store.RequestRow{
+				HTTPStatus: http.StatusTooManyRequests, Status: "error", ErrorCode: code,
+				Stream: body.Stream, CreatedAt: start, TotalMs: elapsedMs(start, h.now()),
+			})
+			writeErr(w, http.StatusTooManyRequests, code, "quota exceeded")
+			return
+		}
+	}
+
+	if body.Stream {
+		h.handleStream(w, r, key, reqID, body.Model, raw, cands, start)
 		return
 	}
 
@@ -187,6 +202,50 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(res.Body)
+}
+
+// hasTools reports whether the request carries a non-empty tools array. An
+// absent field or an empty array (many SDKs default to []) means "no tools".
+func hasTools(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return false // unexpected shape: don't reject on a guess
+	}
+	return len(arr) > 0
+}
+
+// supportsTools reports whether a provider type can accept tool calling.
+//
+// This is a denylist, not an allowlist: only the adapters known to drop tool
+// arguments are excluded. An unknown or empty type is passed through so the
+// upstream rejects it itself — a falsely rejected legal request is far harder
+// to diagnose than a clear upstream error, and legacy/empty types appear in the
+// migration window between provider schema versions.
+func supportsTools(providerType string) bool {
+	return providerType != "anthropic" && providerType != "dashscope"
+}
+
+// writeToolUnsupported writes the 400 for a tool-calling request that no
+// candidate upstream can serve. It names the offending provider types so the
+// client can understand why.
+func writeToolUnsupported(w http.ResponseWriter, cands []router.Candidate) {
+	seen := map[string]bool{}
+	var types []string
+	for _, c := range cands {
+		if !seen[c.Provider.Type] {
+			seen[c.Provider.Type] = true
+			types = append(types, c.Provider.Type)
+		}
+	}
+	msg := fmt.Sprintf("tool calling is not supported for provider type %q; this alias accepts text-only requests", strings.Join(types, ", "))
+	writeJSON(w, http.StatusBadRequest, map[string]any{
+		"error": map[string]any{
+			"message": msg, "type": "invalid_request_error", "code": "unsupported_parameter", "param": "tools",
+		},
+	})
 }
 
 // completeWithFailover tries candidates in order, moving to the next only on a
@@ -256,7 +315,7 @@ func (h *Handler) writeCompleteError(w http.ResponseWriter, key store.APIKey, re
 			_, _ = w.Write(nonEmptyJSON(ue.Body))
 			h.record(key, reqID, alias, store.RequestRow{
 				ProviderID: cand.Provider.ID, UpstreamModel: cand.Target.UpstreamModel,
-				HTTPStatus: ue.Status, Status: "error", ErrorCode: "upstream_4xx",
+				HTTPStatus: ue.Status, Status: "failed", ErrorCode: "upstream_4xx",
 				RetryCount: failedHops(events), RetryEvents: events,
 				TotalMs: elapsedMs(start, h.now()), CreatedAt: start,
 			})
@@ -265,7 +324,7 @@ func (h *Handler) writeCompleteError(w http.ResponseWriter, key store.APIKey, re
 	}
 	h.record(key, reqID, alias, store.RequestRow{
 		ProviderID: cand.Provider.ID, UpstreamModel: cand.Target.UpstreamModel,
-		HTTPStatus: status, Status: "error", ErrorCode: code,
+		HTTPStatus: status, Status: "failed", ErrorCode: code,
 		RetryCount: failedHops(events), RetryEvents: events,
 		TotalMs: elapsedMs(start, h.now()), CreatedAt: start,
 	})
@@ -323,7 +382,7 @@ func (h *Handler) recordErr(key store.APIKey, reqID, alias string, cand router.C
 		ProviderID:    cand.Provider.ID,
 		UpstreamModel: cand.Target.UpstreamModel,
 		HTTPStatus:    httpStatus,
-		Status:        "error",
+		Status:        "failed",
 		Stream:        true,
 		ErrorCode:     code,
 		RetryCount:    failedHops(events),

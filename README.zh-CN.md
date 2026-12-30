@@ -67,6 +67,7 @@
 | 配额 / RPM 限流 | ✅ 已实现（M2b 第 2 部分） |
 | Anthropic 适配器 | ✅ 已实现（M2b 第 3 部分） |
 | DashScope 适配器 | ✅ 已实现（M2b 第 3 部分） |
+| Tool / function calling | 仅 openai 型上游透传；anthropic / dashscope 返回 `400 unsupported_parameter` |
 | 带退避的重试 | M3 |
 | Trace 回放、Prometheus 指标 | M3 |
 | Web 控制台（Vue 3） | M4 |
@@ -120,8 +121,9 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 帧边到边刷出，结尾一定补 `data: [DONE]`。该流式请求在 `requests` 中记为
-`stream=1`，带 `ttfb_ms`、`total_ms`，`status` ∈ `ok` / `failed` / `incomplete`
-（后两者仍记录已消耗成本）。
+`stream=1`，带 `ttfb_ms`、`total_ms`，`status` ∈ `ok` / `failed` / `incomplete` / `error`。
+前三者触达了上游（后两者仍记录已消耗成本）；`error` 表示网关侧拒绝、未触达上游
+（鉴权失败 / 别名不存在 / 参数不支持 / 限流 / 超预算），`cost_usd = 0`。
 
 ## 目录结构
 

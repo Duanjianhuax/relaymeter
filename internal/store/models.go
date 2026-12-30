@@ -51,6 +51,14 @@ type APIKey struct {
 }
 
 // RequestRow is one metered request, written after the upstream call returns.
+//
+// Status has exactly four values:
+//
+//	ok          completed normally; upstream reached; cost actual
+//	failed      upstream reached and failed / retries exhausted; cost actual
+//	incomplete  client disconnected mid-stream; upstream reached; cost actual
+//	error       gateway-side rejection (auth / unknown alias / bad parameter /
+//	            rate limited / over budget); upstream NOT reached; cost 0
 type RequestRow struct {
 	ID               string
 	KeyID            string

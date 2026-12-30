@@ -359,14 +359,17 @@ type openAICompletion struct {
 }
 
 // mapStopReason maps Anthropic stop reasons to OpenAI finish reasons.
+//
+// tool_use maps to "stop", not "tool_calls": the gateway rejects tool calling on
+// non-openai upstreams, so a tool_use stop here can only mean the upstream had
+// tools it was not asked for. Reporting "tool_calls" without any tool_calls
+// deltas would leave clients waiting on arguments that will never arrive.
 func mapStopReason(r string) string {
 	switch r {
 	case "max_tokens":
 		return "length"
-	case "stop_sequence", "end_turn":
+	case "stop_sequence", "end_turn", "tool_use":
 		return "stop"
-	case "tool_use":
-		return "tool_calls"
 	default:
 		return "stop"
 	}
