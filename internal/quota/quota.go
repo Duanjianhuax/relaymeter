@@ -81,9 +81,11 @@ func (l *Limiter) Allow(ctx context.Context, key store.APIKey) error {
 		start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 		sum, err := l.src.SumCostSince(ctx, key.ID, start)
 		if err != nil {
-			// Fail open on a metrics read error rather than block traffic; the
-			// next request re-attempts the seed.
-			l.windows[key.ID] = w
+			// Fail open on a metrics read error rather than block traffic, but
+			// still count the request toward the RPM window: budget depends on
+			// the DB, RPM does not. Dropping the window entry would disable
+			// rate limiting for the whole duration of the read failure.
+			l.windows[key.ID] = append(w, now)
 			return nil
 		}
 		l.spent[key.ID] = sum

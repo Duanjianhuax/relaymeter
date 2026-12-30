@@ -15,6 +15,13 @@ func (f *fakeSource) SumCostSince(context.Context, string, time.Time) (float64, 
 	return f.sum, nil
 }
 
+// errSource always fails the seed read, to exercise the fail-open path.
+type errSource struct{}
+
+func (errSource) SumCostSince(context.Context, string, time.Time) (float64, error) {
+	return 0, context.DeadlineExceeded
+}
+
 // fakeClock is a settable clock for the limiter.
 type fakeClock struct{ t time.Time }
 
@@ -100,5 +107,29 @@ func TestWindowPruningKeepsRecent(t *testing.T) {
 	clk.t = clk.t.Add(2 * time.Second)
 	if err := l.Allow(ctx, key); err != nil {
 		t.Fatalf("after ageing out, should be allowed: %v", err)
+	}
+}
+
+// TestFailOpenStillCountsRPM guards the invariant that a DB seed failure fails
+// open on the *budget* but still counts the request in the RPM window. Dropping
+// the entry would disable rate limiting for the entire duration of the outage.
+func TestFailOpenStillCountsRPM(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)}
+	l := New(errSource{}, clk.now)
+	key := store.APIKey{ID: "k1", RPMLimit: 2, DailyBudgetUSD: 100}
+	ctx := context.Background()
+
+	// Seed read fails every time → budget check is skipped (fail open), but RPM
+	// must still be enforced: two pass, the third is rate_limited.
+	if err := l.Allow(ctx, key); err != nil {
+		t.Fatalf("1st should fail open and pass: %v", err)
+	}
+	if err := l.Allow(ctx, key); err != nil {
+		t.Fatalf("2nd should fail open and pass: %v", err)
+	}
+	if err := l.Allow(ctx, key); err == nil {
+		t.Fatal("3rd must be rate_limited even while seed fails: RPM must still count")
+	} else if e, ok := err.(*Error); !ok || e.Code != CodeRateLimited {
+		t.Fatalf("want rate_limited, got %v", err)
 	}
 }

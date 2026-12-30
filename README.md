@@ -55,6 +55,12 @@ English | [简体中文](README.zh-CN.md)
   the check runs when a request arrives and the cost is charged after it
   completes, so requests already in flight can overshoot by roughly their own
   cost. Enforcement is per process — a second instance would track its own spend.
+  `rpm_limit = 0` or `daily_budget_usd = 0` means **unlimited**, not "blocked"
+  (the checks gate on `> 0`). To disable a leaked key, disable the key itself,
+  not by zeroing its limits. 429 responses are still written to `requests`
+  (`status = error`, `cost = 0`), so any "request count" derived from that table
+  **includes rejected requests** — filter `error_code IN ('rate_limited',
+  'quota_exceeded')` if you want actual upstream call volume.
 - **SQLite persistence** (WAL mode, pure Go driver, no CGO): `providers`, `models`,
   `model_targets`, `api_keys`, `requests`, `traces`, `idempotency`.
 - **Health check.** `GET /healthz` → `{"ok":true}`.

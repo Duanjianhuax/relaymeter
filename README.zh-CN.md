@@ -38,6 +38,10 @@
   超任一限制 → `429`，`rate_limited` 或 `quota_exceeded`。预算计入 `ok`/`failed`/`incomplete`
   三类请求的真实已消耗成本。**预算是软限制：** 请求到达时检查、完成后才计入成本，
   所以已在途的并发请求可能超支各自约一笔请求的成本。配额是**进程内**的——多实例各算各的。
+  `rpm_limit = 0` 或 `daily_budget_usd = 0` 表示**不限制**，不是「禁止」（判据都走 `> 0`）。
+  要停用一个泄漏的 key，请直接禁用该 key，而不是把限额填 0。被限流的 429 请求同样写入
+  `requests` 表（`status = error`、`cost = 0`），所以基于该表算的「请求量」**包含被拒的请求**——
+  若只想要真实上游调用量，请排除 `error_code IN ('rate_limited', 'quota_exceeded')`。
 - **SQLite 持久化**（WAL、纯 Go 驱动、无 CGO）：`providers`、`models`、`model_targets`、
   `api_keys`、`requests`、`traces`、`idempotency` 七张表。
 - **健康检查。** `GET /healthz` → `{"ok":true}`。
