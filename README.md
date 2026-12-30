@@ -5,11 +5,12 @@ records per-request token usage and USD cost.
 
 English | [简体中文](README.zh-CN.md)
 
-> **Status: M2b (part 1) — multi-upstream routing + failover.** One model alias
-> can be served by several providers with weights (smooth weighted round-robin)
-> and a standby (weight 0) taken over on primary failure. Retries-with-backoff,
-> quota/RPM, and the Anthropic / DashScope adapters are still pending in M2b.
-> Remaining gaps are in the [Roadmap](#roadmap) — nothing is left implicit.
+> **Status: M2b (parts 1–2) — multi-upstream routing, failover, and per-key quota.**
+> One model alias can be served by several providers with weights (smooth weighted
+> round-robin) and a standby (weight 0) taken over on primary failure. Each API key
+> has an RPM window and a daily budget. The Anthropic / DashScope adapters and
+> retries-with-backoff are still pending. Remaining gaps are in the
+> [Roadmap](#roadmap) — nothing is left implicit.
 
 ## What works today
 
@@ -45,10 +46,15 @@ English | [简体中文](README.zh-CN.md)
   upstream omits `usage`, tokens are estimated from character count and the row is
   flagged `estimated = true`.
 - **Per-key quota.** Each API key has an `rpm_limit` (60s in-memory sliding
-  window) and a `daily_budget_usd` (seeded from the `requests` table per natural
-  day, then accrued in memory). Over either limit → `429` with `rate_limited` or
-  `quota_exceeded`. Budget counts `ok`, `failed`, and `incomplete` requests' real
-  consumed cost.
+  window, pruned on every request so memory stays bounded) and a
+  `daily_budget_usd` (seeded from the `requests` table for **this key only**,
+  per natural day, then accrued in memory). The natural day resets at the
+  **server's local midnight** (the limiter's clock timezone). Over either limit →
+  `429` with `rate_limited` or `quota_exceeded`. Budget counts `ok`, `failed`,
+  and `incomplete` requests' real consumed cost. **The budget is a soft limit:**
+  the check runs when a request arrives and the cost is charged after it
+  completes, so requests already in flight can overshoot by roughly their own
+  cost. Enforcement is per process — a second instance would track its own spend.
 - **SQLite persistence** (WAL mode, pure Go driver, no CGO): `providers`, `models`,
   `model_targets`, `api_keys`, `requests`, `traces`, `idempotency`.
 - **Health check.** `GET /healthz` → `{"ok":true}`.

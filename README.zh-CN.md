@@ -4,9 +4,9 @@
 
 [English](README.md) | 简体中文
 
-> **当前状态：M2b（第 1 部分）—— 多上游路由 + 故障转移。** 一个模型别名可由多个
-> provider 按权重服务（平滑加权轮询），并可用 `weight=0` 的备用 provider 在主侧失败时接管。
-> 带退避的重试、配额/RPM、Anthropic / DashScope 适配器仍在 M2b 后续。
+> **当前状态：M2b（第 1–2 部分）—— 多上游路由 + 故障转移 + 按 Key 配额。** 一个模型别名
+> 可由多个 provider 按权重服务（平滑加权轮询），并可用 `weight=0` 的备用 provider 在主侧失败时
+> 接管；每个 API Key 有 RPM 窗口与每日预算。Anthropic / DashScope 适配器与带退避的重试仍未做。
 > 剩余缺口都在「路线图」里写明，不留隐含窟窿。
 
 ## 已经能做什么
@@ -32,9 +32,12 @@
 - **计量。** 每个请求算出 `prompt_tokens`、`completion_tokens`、`cost_usd`（6 位小数），
   价格取自别名的每百万 token 单价。上游未返回 `usage` 时按字符数估算，
   并在该行标记 `estimated = true`。
-- **按 Key 配额。** 每个 API Key 有 `rpm_limit`（内存 60s 滑动窗口）与 `daily_budget_usd`
-  （按自然日从 `requests` 表种子累计，之后内存累加）。超任一限制 → `429`，
-  `rate_limited` 或 `quota_exceeded`。预算计入 `ok`/`failed`/`incomplete` 三类请求的真实已消耗成本。
+- **按 Key 配额。** 每个 API Key 有 `rpm_limit`（内存 60s 滑动窗口，每次请求都会裁剪掉
+  过期时间戳，内存有界）与 `daily_budget_usd`（按自然日、**仅汇总当前这个 key** 从 `requests`
+  表种子累计，之后内存累加）。自然日在**服务器本地时区的零点**切换（由 limiter 的时钟决定）。
+  超任一限制 → `429`，`rate_limited` 或 `quota_exceeded`。预算计入 `ok`/`failed`/`incomplete`
+  三类请求的真实已消耗成本。**预算是软限制：** 请求到达时检查、完成后才计入成本，
+  所以已在途的并发请求可能超支各自约一笔请求的成本。配额是**进程内**的——多实例各算各的。
 - **SQLite 持久化**（WAL、纯 Go 驱动、无 CGO）：`providers`、`models`、`model_targets`、
   `api_keys`、`requests`、`traces`、`idempotency` 七张表。
 - **健康检查。** `GET /healthz` → `{"ok":true}`。
