@@ -106,6 +106,20 @@ func rewriteModel(raw []byte, model string) ([]byte, error) {
 	return json.Marshal(m)
 }
 
+// ensureIncludeUsage sets stream_options.include_usage=true unless the client
+// already specified stream_options, so the upstream emits a final usage frame.
+func ensureIncludeUsage(raw []byte) ([]byte, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("request body is not a JSON object: %w", err)
+	}
+	if _, ok := m["stream_options"]; ok {
+		return raw, nil // respect client's explicit choice
+	}
+	m["stream_options"] = json.RawMessage(`{"include_usage":true}`)
+	return json.Marshal(m)
+}
+
 func kindForStatus(status int) ErrKind {
 	switch {
 	case status == http.StatusTooManyRequests:

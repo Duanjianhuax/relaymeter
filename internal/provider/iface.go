@@ -64,7 +64,36 @@ func (e *UpstreamError) Error() string {
 type Client interface {
 	// Complete performs a non-streaming chat completion.
 	Complete(ctx context.Context, req ChatRequest) (*CompleteResult, error)
-	// Stream is added in M2; adapters must implement it once streaming lands.
+	// Stream opens a streaming (SSE) completion. The caller drives the stream
+	// via the returned session and must Close it.
+	Stream(ctx context.Context, req ChatRequest) (StreamSession, error)
+}
+
+// StreamEvent is one SSE frame read from the upstream. Raw is the exact bytes
+// (data lines + terminating blank line) so the proxy can write them verbatim;
+// Data is the joined payload (without the "data: " prefix); Done marks the
+// [DONE] sentinel; HasError marks a frame whose payload is an error object.
+type StreamEvent struct {
+	Raw      []byte
+	Data     []byte
+	Done     bool
+	HasError bool
+}
+
+// StreamSession yields upstream SSE frames one at a time. It accumulates token
+// usage (or flags it estimated) and the completion text as frames are read, so
+// the proxy can meter even a stream that is cut short.
+type StreamSession interface {
+	// Next returns the next frame, or io.EOF at a clean end of stream.
+	Next() (StreamEvent, error)
+	// Usage returns accumulated token usage. Estimated is true when the
+	// upstream never sent a usage-bearing frame.
+	Usage() Usage
+	// CompletionText returns the concatenated delta content seen so far, used
+	// for character-count estimation when usage is absent.
+	CompletionText() string
+	// Close releases the upstream connection (and cancels its context).
+	Close() error
 }
 
 // completionEnvelope is the subset of an OpenAI chat completion we parse for

@@ -215,6 +215,46 @@ SELECT COALESCE(SUM(cost_usd),0) FROM requests WHERE key_id=? AND created_at>=?`
 	return sum.Float64, nil
 }
 
+// ListRequests returns the most recent requests, newest first (admin/tests).
+func (s *Store) ListRequests(ctx context.Context, limit int) ([]RequestRow, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id,key_id,tenant,alias,provider_id,upstream_model,status,http_status,stream,
+  prompt_tokens,completion_tokens,estimated,cost_usd,ttfb_ms,total_ms,retry_count,error_code,created_at
+FROM requests ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RequestRow
+	for rows.Next() {
+		r, err := scanRequest(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func scanRequest(sc interface{ Scan(...any) error }) (RequestRow, error) {
+	var r RequestRow
+	var stream, estimated int
+	var created int64
+	err := sc.Scan(&r.ID, &r.KeyID, &r.Tenant, &r.Alias, &r.ProviderID, &r.UpstreamModel,
+		&r.Status, &r.HTTPStatus, &stream, &r.PromptTokens, &r.CompletionTokens, &estimated,
+		&r.CostUSD, &r.TTFBMs, &r.TotalMs, &r.RetryCount, &r.ErrorCode, &created)
+	if err != nil {
+		return r, err
+	}
+	r.Stream = stream == 1
+	r.Estimated = estimated == 1
+	r.CreatedAt = time.Unix(created, 0)
+	return r, nil
+}
+
 // Usage aggregates requests by day|provider|alias over [from, to).
 func (s *Store) Usage(ctx context.Context, from, to time.Time, groupBy string) ([]UsageBucket, error) {
 	var expr string

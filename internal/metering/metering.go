@@ -49,6 +49,15 @@ func Compute(reqRaw, respRaw []byte, u provider.Usage, p Prices) Cost {
 	}
 }
 
+// EstimateFromText builds a Cost when the upstream never returned usage,
+// estimating tokens from the prompt bytes and the streamed completion text.
+func EstimateFromText(reqRaw []byte, completionText string, p Prices) Cost {
+	pt := approxTokens(extractPromptText(reqRaw))
+	ct := approxTokens(completionText)
+	usd := float64(pt)/1e6*p.InputPer1M + float64(ct)/1e6*p.OutputPer1M
+	return Cost{PromptTokens: pt, CompletionTokens: ct, Estimated: true, USD: round6(usd)}
+}
+
 func round6(v float64) float64 { return math.Round(v*1e6) / 1e6 }
 
 // approxTokens estimates tokens from text length. CJK chars count ~1 token,

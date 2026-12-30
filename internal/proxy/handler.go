@@ -30,11 +30,11 @@ const previewLimit = 200
 
 // Handler serves the OpenAI-compatible data plane.
 type Handler struct {
-	Store    *store.Store
-	Router   *router.Router
-	Sealer   Sealer
-	Log      *slog.Logger
-	Now      func() time.Time // injectable for tests; defaults to time.Now
+	Store  *store.Store
+	Router *router.Router
+	Sealer Sealer
+	Log    *slog.Logger
+	Now    func() time.Time // injectable for tests; defaults to time.Now
 }
 
 // Sealer unseals a stored provider key.
@@ -112,8 +112,20 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Stream {
-		// Streaming lands in M2; reject clearly rather than silently buffering.
-		writeErr(w, http.StatusNotImplemented, "stream_not_supported", "streaming is not yet enabled")
+		cands, err := h.Router.Resolve(r.Context(), body.Model)
+		if errors.Is(err, router.ErrUnknownModel) {
+			h.record(key, reqID, body.Model, store.RequestRow{
+				HTTPStatus: http.StatusNotFound, Status: "error", ErrorCode: "unknown_model",
+				Stream: true, CreatedAt: start, TotalMs: elapsedMs(start, h.now()),
+			})
+			writeErr(w, http.StatusNotFound, "unknown_model", "model alias not found")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal_error", "routing failed")
+			return
+		}
+		h.handleStream(w, r, key, reqID, body.Model, raw, cands[0], start)
 		return
 	}
 
@@ -157,12 +169,12 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(ue.Status)
 				_, _ = w.Write(nonEmptyJSON(ue.Body))
-				h.recordErr(key, reqID, body, cand, ue.Status, "upstream_4xx", start)
+				h.recordErr(key, reqID, body.Model, cand, ue.Status, "upstream_4xx", false, start)
 				return
 			}
 		}
 		h.Log.Warn("upstream failed", "provider", cand.Provider.ID, "err", err)
-		h.recordErr(key, reqID, body, cand, status, code, start)
+		h.recordErr(key, reqID, body.Model, cand, status, code, false, start)
 		writeErr(w, status, code, "upstream request failed")
 		return
 	}
@@ -219,17 +231,62 @@ func (h *Handler) record(key store.APIKey, reqID, alias string, row store.Reques
 	}
 }
 
-func (h *Handler) recordErr(key store.APIKey, reqID string, body chatBody, cand router.Candidate, httpStatus int, code string, start time.Time) {
-	h.record(key, reqID, body.Model, store.RequestRow{
+func (h *Handler) recordErr(key store.APIKey, reqID, alias string, cand router.Candidate, httpStatus int, code string, isStream bool, start time.Time) {
+	h.record(key, reqID, alias, store.RequestRow{
 		ProviderID:    cand.Provider.ID,
 		UpstreamModel: cand.Model.UpstreamModel,
 		HTTPStatus:    httpStatus,
 		Status:        "error",
-		Stream:        body.Stream,
+		Stream:        isStream,
 		ErrorCode:     code,
 		TotalMs:       elapsedMs(start, h.now()),
 		CreatedAt:     start,
 	})
+}
+
+// httpStatusFor maps an adapter error to the gateway's HTTP status.
+func httpStatusFor(err error) int {
+	var ue *provider.UpstreamError
+	if errors.As(err, &ue) {
+		switch ue.Kind {
+		case provider.ErrTimeout:
+			return http.StatusGatewayTimeout
+		case provider.ErrUpstream4xx:
+			return ue.Status
+		}
+	}
+	return http.StatusBadGateway
+}
+
+// errCodeFor maps an adapter error to a gateway error code.
+func errCodeFor(err error) string {
+	var ue *provider.UpstreamError
+	if errors.As(err, &ue) {
+		switch ue.Kind {
+		case provider.ErrTimeout:
+			return "upstream_timeout"
+		case provider.ErrUpstream4xx:
+			return "upstream_4xx"
+		}
+	}
+	return "upstream_error"
+}
+
+// writeUpstreamError writes an error response for a failure that occurred
+// before any stream bytes were sent.
+func writeUpstreamError(w http.ResponseWriter, err error) {
+	var ue *provider.UpstreamError
+	if errors.As(err, &ue) && ue.Kind == provider.ErrUpstream4xx {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(ue.Status)
+		_, _ = w.Write(nonEmptyJSON(ue.Body))
+		return
+	}
+	status, code := http.StatusBadGateway, "upstream_error"
+	if errors.As(err, &ue) && ue.Kind == provider.ErrTimeout {
+		status, code = http.StatusGatewayTimeout, "upstream_timeout"
+	}
+	writeErr(w, status, code, "upstream request failed")
 }
 
 func bearer(r *http.Request) string {
