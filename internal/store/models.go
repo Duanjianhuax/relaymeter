@@ -17,14 +17,24 @@ type Provider struct {
 	CreatedAt time.Time
 }
 
-// Model maps a client-facing alias to a concrete provider + upstream model
-// with per-1M-token USD prices.
+// Model maps a client-facing alias to its per-1M-token USD prices. Which
+// providers serve an alias is stored separately in ModelTarget (an alias may
+// have several weighted targets in M2b).
 type Model struct {
+	Alias       string
+	InputPrice  float64 // USD / 1M tokens
+	OutputPrice float64 // USD / 1M tokens
+	Enabled     bool
+}
+
+// ModelTarget binds an alias to a provider + upstream model with a weight.
+// weight > 0 → normal traffic (smooth weighted round-robin); weight == 0 →
+// standby: not used for normal traffic, only taken over on primary failure.
+type ModelTarget struct {
 	Alias         string
 	ProviderID    string
 	UpstreamModel string
-	InputPrice    float64 // USD / 1M tokens
-	OutputPrice   float64 // USD / 1M tokens
+	Weight        int
 	Enabled       bool
 }
 
@@ -59,7 +69,18 @@ type RequestRow struct {
 	TotalMs          int
 	RetryCount       int
 	ErrorCode        string
+	RetryEvents      []RetryEvent // failover/retry hops (M2b), nil when none
 	CreatedAt        time.Time
+}
+
+// RetryEvent is one failover/retry hop recorded for trace replay. The column
+// lives on requests.retry_events (JSON array); M3 renders it as a timeline.
+type RetryEvent struct {
+	Attempt   int    `json:"attempt"`
+	Provider  string `json:"provider"`
+	Error     string `json:"error"`
+	ElapsedMs int    `json:"elapsed_ms"`
+	Outcome   string `json:"outcome"` // failed | succeed
 }
 
 // TraceRow is the replayable per-request record. Previews are truncated;

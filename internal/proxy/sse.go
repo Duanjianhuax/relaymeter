@@ -12,27 +12,61 @@ import (
 	"github.com/Duanjianhuax/relaymeter/internal/store"
 )
 
-// handleStream serves a streaming (SSE) chat completion. It forwards each
-// upstream frame to the client as it arrives, meters usage as the stream is
+// handleStream serves a streaming (SSE) chat completion. It opens the upstream
+// stream (failing over across candidates only before any bytes reach the
+// client), forwards each frame as it arrives, meters usage as the stream is
 // parsed, and records the request even when the client disconnects mid-stream.
-func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store.APIKey, reqID, alias string, raw []byte, cand router.Candidate, start time.Time) {
-	apiKey, err := h.Sealer.Open(cand.Provider.APIKeyEnc)
-	if err != nil {
-		h.Log.Error("unseal provider key failed", "provider", cand.Provider.ID, "err", err)
-		writeErr(w, http.StatusInternalServerError, "internal_error", "provider key error")
-		return
+func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store.APIKey, reqID, alias string, raw []byte, cands []router.Candidate, start time.Time) {
+	// Open a stream, failing over on retryable errors — but only before any
+	// response bytes are written. Once a session is live we commit to it.
+	var (
+		sess    provider.StreamSession
+		cand    router.Candidate
+		events  []store.RetryEvent
+		openErr error
+	)
+	for i, c := range cands {
+		if i >= maxFailoverAttempts {
+			break
+		}
+		cand = c
+		attemptStart := h.now()
+		apiKey, err := h.Sealer.Open(c.Provider.APIKeyEnc)
+		if err != nil {
+			openErr = err
+			h.Log.Error("unseal provider key failed", "provider", c.Provider.ID, "err", err)
+			break
+		}
+		client := provider.NewOpenAICompat(c.Provider.BaseURL, string(apiKey))
+		s, err := client.Stream(r.Context(), provider.ChatRequest{
+			Model:       alias,
+			UpstreamMod: c.Target.UpstreamModel,
+			Stream:      true,
+			Raw:         raw,
+		})
+		if err == nil {
+			sess = s
+			if i > 0 {
+				events = append(events, store.RetryEvent{
+					Attempt: i + 1, Provider: c.Provider.ID,
+					ElapsedMs: elapsedMs(attemptStart, h.now()), Outcome: "succeed",
+				})
+			}
+			break
+		}
+		openErr = err
+		events = append(events, store.RetryEvent{
+			Attempt: i + 1, Provider: c.Provider.ID, Error: errKindName(err),
+			ElapsedMs: elapsedMs(attemptStart, h.now()), Outcome: "failed",
+		})
+		h.Log.Warn("upstream stream open failed", "provider", c.Provider.ID, "kind", errKindName(err))
+		if !retryable(err) || i == len(cands)-1 {
+			break
+		}
 	}
-	client := provider.NewOpenAICompat(cand.Provider.BaseURL, string(apiKey))
-
-	sess, err := client.Stream(r.Context(), provider.ChatRequest{
-		Model:       alias,
-		UpstreamMod: cand.Model.UpstreamModel,
-		Stream:      true,
-		Raw:         raw,
-	})
-	if err != nil {
-		h.recordErr(key, reqID, alias, cand, httpStatusFor(err), errCodeFor(err), true, start)
-		writeUpstreamError(w, err)
+	if sess == nil {
+		h.recordErr(key, reqID, alias, cand, events, httpStatusFor(openErr), errCodeFor(openErr), start)
+		writeUpstreamError(w, openErr)
 		return
 	}
 	defer sess.Close()
@@ -103,7 +137,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store
 	cost := meterStream(raw, sess, cand)
 	h.record(key, reqID, alias, store.RequestRow{
 		ProviderID:       cand.Provider.ID,
-		UpstreamModel:    cand.Model.UpstreamModel,
+		UpstreamModel:    cand.Target.UpstreamModel,
 		HTTPStatus:       http.StatusOK,
 		Status:           status,
 		Stream:           true,
@@ -113,6 +147,8 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store
 		CostUSD:          cost.USD,
 		TTFBMs:           ttfbMs,
 		TotalMs:          elapsedMs(start, h.now()),
+		RetryCount:       failedHops(events),
+		RetryEvents:      events,
 		ErrorCode:        errCode,
 		CreatedAt:        start,
 	})

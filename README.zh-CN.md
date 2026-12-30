@@ -4,9 +4,10 @@
 
 [English](README.md) | 简体中文
 
-> **当前状态：M2a —— 已支持流式。** 网关逐帧转发 SSE 流，并从流本身计量用量。
-> 多上游权重、故障转移、配额，以及 Anthropic / DashScope 适配器尚未开始（M2b）；
-> 剩余缺口都在下面的「路线图」里写明，不留隐含窟窿。
+> **当前状态：M2b（第 1 部分）—— 多上游路由 + 故障转移。** 一个模型别名可由多个
+> provider 按权重服务（平滑加权轮询），并可用 `weight=0` 的备用 provider 在主侧失败时接管。
+> 带退避的重试、配额/RPM、Anthropic / DashScope 适配器仍在 M2b 后续。
+> 剩余缺口都在「路线图」里写明，不留隐含窟窿。
 
 ## 已经能做什么
 
@@ -19,15 +20,17 @@
 - **如实的流式记账。** 客户端中途断开 → 请求记为 `incomplete`，保留已消耗成本；
   上游在已发出部分字节后出错 → 向流内注入一帧 `data: {"error":...}`，请求记为 `failed`。
   两种情况都不会被悄悄丢弃。
+- **多上游路由。** 一个别名映射到多个按权重绑定的 provider。正常流量按**平滑加权轮询**
+  分发（大量请求下近乎精确）。`weight = 0` 表示**备用**：不接正常流量，只在主侧失败时接管。
+  **只有可重试错误**（连接失败 / 超时 / 5xx / 429）才转移，最多跨 provider 一次；
+  客户端 4xx 原样透传。每次转移记为请求上的一条 `retry_event`。
 - **API Key 鉴权。** 客户端 key 以 SHA-256 哈希存储，明文仅在种子时刻展示一次；
   上游 provider key 用 AES-256-GCM 加密落库。
-- **别名路由。** 客户端只认模型别名，由别名解析到「provider + 上游模型」，
-  调用方无需知道背后是哪家。
 - **计量。** 每个请求算出 `prompt_tokens`、`completion_tokens`、`cost_usd`（6 位小数），
   价格取自别名的每百万 token 单价。上游未返回 `usage` 时按字符数估算，
   并在该行标记 `estimated = true`。
-- **SQLite 持久化**（WAL、纯 Go 驱动、无 CGO）：`providers`、`models`、`api_keys`、
-  `requests`、`traces`、`idempotency` 六张表。
+- **SQLite 持久化**（WAL、纯 Go 驱动、无 CGO）：`providers`、`models`、`model_targets`、
+  `api_keys`、`requests`、`traces`、`idempotency` 七张表。
 - **健康检查。** `GET /healthz` → `{"ok":true}`。
 
 ## 路线图
@@ -35,9 +38,10 @@
 | 能力 | 状态 |
 |---|---|
 | 流式（`stream: true`） | ✅ 已实现（M2a） |
-| 多上游、权重、故障转移 | M2b |
+| 多上游、权重、故障转移 | ✅ 已实现（M2b 第 1 部分） |
 | 配额 / RPM 限流 | M2b |
 | Anthropic、DashScope 适配器 | M2b |
+| 带退避的重试 | M3 |
 | Trace 回放、Prometheus 指标 | M3 |
 | Web 控制台（Vue 3） | M4 |
 | Admin API | 未开始 —— provider/密钥目前用 YAML 种子文件写入 |

@@ -29,8 +29,12 @@ type Config struct {
 // existing rows (by natural key) are left untouched.
 type Bootstrap struct {
 	Providers []ProviderSeed `yaml:"providers"`
-	Models    []ModelSeed    `yaml:"models"`
-	Keys      []KeySeed      `yaml:"keys"`
+	// Models declares alias prices. An alias's provider bindings live in
+	// Targets (M2b); a Model may appear without Targets and still route if a
+	// legacy single-target model row exists.
+	Models  []ModelSeed  `yaml:"models"`
+	Targets []TargetSeed `yaml:"targets"`
+	Keys    []KeySeed    `yaml:"keys"`
 }
 
 type ProviderSeed struct {
@@ -43,13 +47,23 @@ type ProviderSeed struct {
 	Enabled *bool  `yaml:"enabled"`
 }
 
+// ModelSeed now carries only the alias price. Provider bindings move to
+// TargetSeed so one alias can be served by several weighted providers.
 type ModelSeed struct {
-	Alias         string  `yaml:"alias"`
-	ProviderID    string  `yaml:"provider_id"`
-	UpstreamModel string  `yaml:"upstream_model"`
-	InputPrice    float64 `yaml:"input_price"`
-	OutputPrice   float64 `yaml:"output_price"`
-	Enabled       *bool   `yaml:"enabled"`
+	Alias       string  `yaml:"alias"`
+	InputPrice  float64 `yaml:"input_price"`
+	OutputPrice float64 `yaml:"output_price"`
+	Enabled     *bool   `yaml:"enabled"`
+}
+
+// TargetSeed binds an alias to a provider + upstream model with a weight.
+// weight > 0 = normal traffic (SWRR); weight == 0 = standby (failover only).
+type TargetSeed struct {
+	Alias         string `yaml:"alias"`
+	ProviderID    string `yaml:"provider_id"`
+	UpstreamModel string `yaml:"upstream_model"`
+	Weight        int    `yaml:"weight"`
+	Enabled       *bool  `yaml:"enabled"`
 }
 
 type KeySeed struct {

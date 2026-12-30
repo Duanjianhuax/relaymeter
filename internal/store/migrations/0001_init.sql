@@ -12,8 +12,6 @@ CREATE TABLE IF NOT EXISTS providers (
 
 CREATE TABLE IF NOT EXISTS models (
     alias          TEXT PRIMARY KEY,
-    provider_id    TEXT NOT NULL,
-    upstream_model TEXT NOT NULL,
     input_price    REAL NOT NULL,           -- USD / 1M tokens
     output_price   REAL NOT NULL,           -- USD / 1M tokens
     enabled        INTEGER NOT NULL DEFAULT 1
@@ -48,6 +46,7 @@ CREATE TABLE IF NOT EXISTS requests (
     total_ms          INTEGER NOT NULL DEFAULT 0,
     retry_count       INTEGER NOT NULL DEFAULT 0,
     error_code        TEXT,
+    retry_events      TEXT,                  -- JSON array of failover hops (M2b)
     created_at        INTEGER NOT NULL
 );
 

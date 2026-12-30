@@ -55,10 +55,14 @@ func setup(t *testing.T, upstreamURL string) (*Handler, string) {
 		t.Fatalf("provider: %v", err)
 	}
 	if err := st.UpsertModel(ctx, store.Model{
-		Alias: "chat-fast", ProviderID: "p1", UpstreamModel: "up-model",
-		InputPrice: 1.0, OutputPrice: 2.0, Enabled: true,
+		Alias: "chat-fast", InputPrice: 1.0, OutputPrice: 2.0, Enabled: true,
 	}); err != nil {
 		t.Fatalf("model: %v", err)
+	}
+	if err := st.UpsertModelTarget(ctx, store.ModelTarget{
+		Alias: "chat-fast", ProviderID: "p1", UpstreamModel: "up-model", Weight: 1, Enabled: true,
+	}); err != nil {
+		t.Fatalf("model target: %v", err)
 	}
 	const plainKey = "sk-test-key"
 	sum := sha256.Sum256([]byte(plainKey))

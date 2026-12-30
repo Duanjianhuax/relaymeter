@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -15,6 +16,9 @@ import (
 
 //go:embed migrations/0001_init.sql
 var initSQL string
+
+//go:embed migrations/0002_model_targets.sql
+var targetsSQL string
 
 // ErrNotFound is returned by single-row lookups that miss.
 var ErrNotFound = errors.New("not found")
@@ -37,7 +41,10 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 	if _, err := db.ExecContext(ctx, initSQL); err != nil {
-		return nil, fmt.Errorf("migrate: %w", err)
+		return nil, fmt.Errorf("migrate 0001: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, targetsSQL); err != nil {
+		return nil, fmt.Errorf("migrate 0002: %w", err)
 	}
 	return &Store{db: db}, nil
 }
@@ -100,17 +107,16 @@ func scanProvider(sc interface{ Scan(...any) error }) (Provider, error) {
 	return p, nil
 }
 
-// ---- models ----
+// ---- models (alias prices) + model_targets (provider bindings) ----
 
 func (s *Store) UpsertModel(ctx context.Context, m Model) error {
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO models(alias,provider_id,upstream_model,input_price,output_price,enabled)
-VALUES(?,?,?,?,?,?)
+INSERT INTO models(alias,input_price,output_price,enabled)
+VALUES(?,?,?,?)
 ON CONFLICT(alias) DO UPDATE SET
-  provider_id=excluded.provider_id, upstream_model=excluded.upstream_model,
   input_price=excluded.input_price, output_price=excluded.output_price,
   enabled=excluded.enabled`,
-		m.Alias, m.ProviderID, m.UpstreamModel, m.InputPrice, m.OutputPrice, boolInt(m.Enabled))
+		m.Alias, m.InputPrice, m.OutputPrice, boolInt(m.Enabled))
 	return err
 }
 
@@ -118,8 +124,8 @@ func (s *Store) GetModel(ctx context.Context, alias string) (Model, error) {
 	var m Model
 	var enabled int
 	err := s.db.QueryRowContext(ctx, `
-SELECT alias,provider_id,upstream_model,input_price,output_price,enabled FROM models WHERE alias=?`, alias).
-		Scan(&m.Alias, &m.ProviderID, &m.UpstreamModel, &m.InputPrice, &m.OutputPrice, &enabled)
+SELECT alias,input_price,output_price,enabled FROM models WHERE alias=?`, alias).
+		Scan(&m.Alias, &m.InputPrice, &m.OutputPrice, &enabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, ErrNotFound
 	}
@@ -132,7 +138,7 @@ SELECT alias,provider_id,upstream_model,input_price,output_price,enabled FROM mo
 
 func (s *Store) ListModels(ctx context.Context) ([]Model, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT alias,provider_id,upstream_model,input_price,output_price,enabled FROM models ORDER BY alias`)
+SELECT alias,input_price,output_price,enabled FROM models ORDER BY alias`)
 	if err != nil {
 		return nil, err
 	}
@@ -141,11 +147,43 @@ SELECT alias,provider_id,upstream_model,input_price,output_price,enabled FROM mo
 	for rows.Next() {
 		var m Model
 		var enabled int
-		if err := rows.Scan(&m.Alias, &m.ProviderID, &m.UpstreamModel, &m.InputPrice, &m.OutputPrice, &enabled); err != nil {
+		if err := rows.Scan(&m.Alias, &m.InputPrice, &m.OutputPrice, &enabled); err != nil {
 			return nil, err
 		}
 		m.Enabled = enabled == 1
 		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertModelTarget(ctx context.Context, t ModelTarget) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO model_targets(alias,provider_id,upstream_model,weight,enabled)
+VALUES(?,?,?,?,?)
+ON CONFLICT(alias,provider_id) DO UPDATE SET
+  upstream_model=excluded.upstream_model, weight=excluded.weight, enabled=excluded.enabled`,
+		t.Alias, t.ProviderID, t.UpstreamModel, t.Weight, boolInt(t.Enabled))
+	return err
+}
+
+// ListModelTargets returns an alias's provider bindings, ordered by provider id
+// for stable routing.
+func (s *Store) ListModelTargets(ctx context.Context, alias string) ([]ModelTarget, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT alias,provider_id,upstream_model,weight,enabled FROM model_targets WHERE alias=? ORDER BY provider_id`, alias)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ModelTarget
+	for rows.Next() {
+		var t ModelTarget
+		var enabled int
+		if err := rows.Scan(&t.Alias, &t.ProviderID, &t.UpstreamModel, &t.Weight, &enabled); err != nil {
+			return nil, err
+		}
+		t.Enabled = enabled == 1
+		out = append(out, t)
 	}
 	return out, rows.Err()
 }
@@ -193,12 +231,20 @@ func (s *Store) CountKeys(ctx context.Context) (int, error) {
 // ---- requests / usage ----
 
 func (s *Store) InsertRequest(ctx context.Context, r RequestRow) error {
+	var retryJSON any
+	if len(r.RetryEvents) > 0 {
+		b, err := json.Marshal(r.RetryEvents)
+		if err != nil {
+			return err
+		}
+		retryJSON = string(b)
+	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO requests(id,key_id,tenant,alias,provider_id,upstream_model,status,http_status,stream,
-  prompt_tokens,completion_tokens,estimated,cost_usd,ttfb_ms,total_ms,retry_count,error_code,created_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  prompt_tokens,completion_tokens,estimated,cost_usd,ttfb_ms,total_ms,retry_count,error_code,retry_events,created_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.KeyID, r.Tenant, r.Alias, r.ProviderID, r.UpstreamModel, r.Status, r.HTTPStatus, boolInt(r.Stream),
-		r.PromptTokens, r.CompletionTokens, boolInt(r.Estimated), r.CostUSD, r.TTFBMs, r.TotalMs, r.RetryCount, r.ErrorCode, r.CreatedAt.Unix())
+		r.PromptTokens, r.CompletionTokens, boolInt(r.Estimated), r.CostUSD, r.TTFBMs, r.TotalMs, r.RetryCount, r.ErrorCode, retryJSON, r.CreatedAt.Unix())
 	return err
 }
 
@@ -222,7 +268,7 @@ func (s *Store) ListRequests(ctx context.Context, limit int) ([]RequestRow, erro
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id,key_id,tenant,alias,provider_id,upstream_model,status,http_status,stream,
-  prompt_tokens,completion_tokens,estimated,cost_usd,ttfb_ms,total_ms,retry_count,error_code,created_at
+  prompt_tokens,completion_tokens,estimated,cost_usd,ttfb_ms,total_ms,retry_count,error_code,retry_events,created_at
 FROM requests ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -243,15 +289,19 @@ func scanRequest(sc interface{ Scan(...any) error }) (RequestRow, error) {
 	var r RequestRow
 	var stream, estimated int
 	var created int64
+	var retryJSON sql.NullString
 	err := sc.Scan(&r.ID, &r.KeyID, &r.Tenant, &r.Alias, &r.ProviderID, &r.UpstreamModel,
 		&r.Status, &r.HTTPStatus, &stream, &r.PromptTokens, &r.CompletionTokens, &estimated,
-		&r.CostUSD, &r.TTFBMs, &r.TotalMs, &r.RetryCount, &r.ErrorCode, &created)
+		&r.CostUSD, &r.TTFBMs, &r.TotalMs, &r.RetryCount, &r.ErrorCode, &retryJSON, &created)
 	if err != nil {
 		return r, err
 	}
 	r.Stream = stream == 1
 	r.Estimated = estimated == 1
 	r.CreatedAt = time.Unix(created, 0)
+	if retryJSON.Valid && retryJSON.String != "" {
+		_ = json.Unmarshal([]byte(retryJSON.String), &r.RetryEvents)
+	}
 	return r, nil
 }
 

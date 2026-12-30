@@ -46,10 +46,21 @@ func Apply(ctx context.Context, s *store.Store, sealer *cryptoutil.Sealer, b con
 			enabled = *m.Enabled
 		}
 		if err := s.UpsertModel(ctx, store.Model{
-			Alias: m.Alias, ProviderID: m.ProviderID, UpstreamModel: m.UpstreamModel,
-			InputPrice: m.InputPrice, OutputPrice: m.OutputPrice, Enabled: enabled,
+			Alias: m.Alias, InputPrice: m.InputPrice, OutputPrice: m.OutputPrice, Enabled: enabled,
 		}); err != nil {
 			return fmt.Errorf("upsert model %q: %w", m.Alias, err)
+		}
+	}
+	for _, t := range b.Targets {
+		enabled := true
+		if t.Enabled != nil {
+			enabled = *t.Enabled
+		}
+		if err := s.UpsertModelTarget(ctx, store.ModelTarget{
+			Alias: t.Alias, ProviderID: t.ProviderID, UpstreamModel: t.UpstreamModel,
+			Weight: t.Weight, Enabled: enabled,
+		}); err != nil {
+			return fmt.Errorf("upsert target %q->%q: %w", t.Alias, t.ProviderID, err)
 		}
 	}
 

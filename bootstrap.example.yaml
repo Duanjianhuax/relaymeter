@@ -1,5 +1,5 @@
-# Example bootstrap: seeds one provider, one alias and one demo key.
-# Copy to bootstrap.yaml and fill in real values, then set RELAYMETER_BOOTSTRAP.
+# Example bootstrap: seeds providers, one alias (price) + its weighted targets,
+# and one demo key. Copy to bootstrap.yaml, fill real values, set RELAYMETER_BOOTSTRAP.
 # Never commit real keys — this file is a template only.
 providers:
   - id: deepseek
@@ -9,14 +9,32 @@ providers:
     api_key: sk-REPLACE_ME
     weight: 1
     enabled: true
+  - id: backup
+    name: Backup provider
+    type: openai
+    base_url: https://api.example.com
+    api_key: sk-REPLACE_ME
+    weight: 1
+    enabled: false
 
+# One alias = one price table. Its providers are declared under `targets`.
 models:
   - alias: chat-fast          # the model id clients send
-    provider_id: deepseek
-    upstream_model: deepseek-chat
     input_price: 0.27         # USD / 1M input tokens
     output_price: 1.10        # USD / 1M output tokens
     enabled: true
+
+targets:
+  # weight > 0 → normal traffic, distributed by smooth weighted round-robin.
+  - alias: chat-fast
+    provider_id: deepseek
+    upstream_model: deepseek-chat
+    weight: 1
+  # weight = 0 → standby: no normal traffic, only used when the primary fails.
+  - alias: chat-fast
+    provider_id: backup
+    upstream_model: deepseek-chat
+    weight: 0
 
 keys:
   - name: demo

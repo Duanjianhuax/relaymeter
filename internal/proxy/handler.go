@@ -125,7 +125,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "internal_error", "routing failed")
 			return
 		}
-		h.handleStream(w, r, key, reqID, body.Model, raw, cands[0], start)
+		h.handleStream(w, r, key, reqID, body.Model, raw, cands, start)
 		return
 	}
 
@@ -142,48 +142,17 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal_error", "routing failed")
 		return
 	}
-	cand := cands[0]
 
-	apiKey, err := h.Sealer.Open(cand.Provider.APIKeyEnc)
+	res, cand, events, err := h.completeWithFailover(r, body.Model, raw, cands)
 	if err != nil {
-		h.Log.Error("unseal provider key failed", "provider", cand.Provider.ID, "err", err)
-		writeErr(w, http.StatusInternalServerError, "internal_error", "provider key error")
-		return
-	}
-	client := provider.NewOpenAICompat(cand.Provider.BaseURL, string(apiKey))
-
-	res, err := client.Complete(r.Context(), provider.ChatRequest{
-		Model:       body.Model,
-		UpstreamMod: cand.Model.UpstreamModel,
-		Raw:         raw,
-	})
-	if err != nil {
-		var ue *provider.UpstreamError
-		status, code := http.StatusBadGateway, "upstream_error"
-		if errors.As(err, &ue) {
-			switch ue.Kind {
-			case provider.ErrTimeout:
-				status, code = http.StatusGatewayTimeout, "upstream_timeout"
-			case provider.ErrUpstream4xx:
-				// Pass 4xx through verbatim (not retryable).
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(ue.Status)
-				_, _ = w.Write(nonEmptyJSON(ue.Body))
-				h.recordErr(key, reqID, body.Model, cand, ue.Status, "upstream_4xx", false, start)
-				return
-			}
-		}
-		h.Log.Warn("upstream failed", "provider", cand.Provider.ID, "err", err)
-		h.recordErr(key, reqID, body.Model, cand, status, code, false, start)
-		writeErr(w, status, code, "upstream request failed")
+		h.writeCompleteError(w, key, reqID, body.Model, cand, events, err, start)
 		return
 	}
 
 	cost := metering.Compute(raw, res.Body, res.Usage, metering.FromModel(cand.Model))
-	totalMs := elapsedMs(start, h.now())
 	h.record(key, reqID, body.Model, store.RequestRow{
 		ProviderID:       cand.Provider.ID,
-		UpstreamModel:    cand.Model.UpstreamModel,
+		UpstreamModel:    cand.Target.UpstreamModel,
 		HTTPStatus:       http.StatusOK,
 		Status:           "ok",
 		Stream:           body.Stream,
@@ -191,13 +160,109 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		CompletionTokens: cost.CompletionTokens,
 		Estimated:        cost.Estimated,
 		CostUSD:          cost.USD,
-		TotalMs:          totalMs,
+		TotalMs:          elapsedMs(start, h.now()),
+		RetryCount:       failedHops(events),
+		RetryEvents:      events,
 		CreatedAt:        start,
 	})
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(res.Body)
+}
+
+// completeWithFailover tries candidates in order, moving to the next only on a
+// retryable error, up to maxFailoverAttempts total tries. It returns the last
+// attempted candidate and the recorded hop events (failures + the final
+// outcome) so the caller can meter and trace.
+func (h *Handler) completeWithFailover(r *http.Request, alias string, raw []byte, cands []router.Candidate) (*provider.CompleteResult, router.Candidate, []store.RetryEvent, error) {
+	events := make([]store.RetryEvent, 0, len(cands))
+	attempts := 0
+	var lastCand router.Candidate
+	var lastErr error
+
+	for i, cand := range cands {
+		if attempts >= maxFailoverAttempts {
+			break
+		}
+		attempts++
+		lastCand = cand
+		attemptStart := h.now()
+
+		apiKey, err := h.Sealer.Open(cand.Provider.APIKeyEnc)
+		if err != nil {
+			h.Log.Error("unseal provider key failed", "provider", cand.Provider.ID, "err", err)
+			lastErr = err
+			break
+		}
+		client := provider.NewOpenAICompat(cand.Provider.BaseURL, string(apiKey))
+		res, err := client.Complete(r.Context(), provider.ChatRequest{
+			Model:       alias,
+			UpstreamMod: cand.Target.UpstreamModel,
+			Raw:         raw,
+		})
+		if err == nil {
+			if attempts > 1 {
+				events = append(events, store.RetryEvent{
+					Attempt: attempts, Provider: cand.Provider.ID,
+					ElapsedMs: elapsedMs(attemptStart, h.now()), Outcome: "succeed",
+				})
+			}
+			return res, cand, events, nil
+		}
+		lastErr = err
+		events = append(events, store.RetryEvent{
+			Attempt: attempts, Provider: cand.Provider.ID,
+			Error: errKindName(err), ElapsedMs: elapsedMs(attemptStart, h.now()), Outcome: "failed",
+		})
+		h.Log.Warn("upstream attempt failed", "provider", cand.Provider.ID, "kind", errKindName(err))
+		if !retryable(err) || i == len(cands)-1 {
+			break
+		}
+	}
+	return nil, lastCand, events, lastErr
+}
+
+// writeCompleteError records and writes the terminal failure of a non-stream
+// request that exhausted its candidates.
+func (h *Handler) writeCompleteError(w http.ResponseWriter, key store.APIKey, reqID, alias string, cand router.Candidate, events []store.RetryEvent, err error, start time.Time) {
+	var ue *provider.UpstreamError
+	status, code := http.StatusBadGateway, "upstream_error"
+	if errors.As(err, &ue) {
+		switch ue.Kind {
+		case provider.ErrTimeout:
+			status, code = http.StatusGatewayTimeout, "upstream_timeout"
+		case provider.ErrUpstream4xx:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(ue.Status)
+			_, _ = w.Write(nonEmptyJSON(ue.Body))
+			h.record(key, reqID, alias, store.RequestRow{
+				ProviderID: cand.Provider.ID, UpstreamModel: cand.Target.UpstreamModel,
+				HTTPStatus: ue.Status, Status: "error", ErrorCode: "upstream_4xx",
+				RetryCount: failedHops(events), RetryEvents: events,
+				TotalMs: elapsedMs(start, h.now()), CreatedAt: start,
+			})
+			return
+		}
+	}
+	h.record(key, reqID, alias, store.RequestRow{
+		ProviderID: cand.Provider.ID, UpstreamModel: cand.Target.UpstreamModel,
+		HTTPStatus: status, Status: "error", ErrorCode: code,
+		RetryCount: failedHops(events), RetryEvents: events,
+		TotalMs: elapsedMs(start, h.now()), CreatedAt: start,
+	})
+	writeErr(w, status, code, "upstream request failed")
+}
+
+// failedHops counts failed attempt events (retry_count semantics).
+func failedHops(events []store.RetryEvent) int {
+	n := 0
+	for _, e := range events {
+		if e.Outcome == "failed" {
+			n++
+		}
+	}
+	return n
 }
 
 // auth extracts and validates the bearer key. On failure it writes a 401 and
@@ -231,14 +296,16 @@ func (h *Handler) record(key store.APIKey, reqID, alias string, row store.Reques
 	}
 }
 
-func (h *Handler) recordErr(key store.APIKey, reqID, alias string, cand router.Candidate, httpStatus int, code string, isStream bool, start time.Time) {
+func (h *Handler) recordErr(key store.APIKey, reqID, alias string, cand router.Candidate, events []store.RetryEvent, httpStatus int, code string, start time.Time) {
 	h.record(key, reqID, alias, store.RequestRow{
 		ProviderID:    cand.Provider.ID,
-		UpstreamModel: cand.Model.UpstreamModel,
+		UpstreamModel: cand.Target.UpstreamModel,
 		HTTPStatus:    httpStatus,
 		Status:        "error",
-		Stream:        isStream,
+		Stream:        true,
 		ErrorCode:     code,
+		RetryCount:    failedHops(events),
+		RetryEvents:   events,
 		TotalMs:       elapsedMs(start, h.now()),
 		CreatedAt:     start,
 	})

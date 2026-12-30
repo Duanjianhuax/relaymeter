@@ -5,11 +5,11 @@ records per-request token usage and USD cost.
 
 English | [简体中文](README.zh-CN.md)
 
-> **Status: M2a — streaming added.** The gateway now forwards SSE streams
-> frame-by-frame and meters usage from the stream itself.
-> Multi-upstream weighting, failover, quota, and the Anthropic / DashScope
-> adapters are still pending (Milestone 2b); remaining gaps are in the
-> [Roadmap](#roadmap) — nothing is left implicit.
+> **Status: M2b (part 1) — multi-upstream routing + failover.** One model alias
+> can be served by several providers with weights (smooth weighted round-robin)
+> and a standby (weight 0) taken over on primary failure. Retries-with-backoff,
+> quota/RPM, and the Anthropic / DashScope adapters are still pending in M2b.
+> Remaining gaps are in the [Roadmap](#roadmap) — nothing is left implicit.
 
 ## What works today
 
@@ -26,17 +26,21 @@ English | [简体中文](README.zh-CN.md)
   saved as `incomplete` with the cost consumed so far; if the upstream breaks after
   bytes are already sent, an in-stream `data: {"error":...}` frame is emitted and the
   request is saved as `failed`. Neither is silently dropped.
+- **Multi-upstream routing.** One alias maps to several providers bound with weights.
+  Normal traffic is distributed by **smooth weighted round-robin** (near-exact over
+  many requests). `weight = 0` means **standby**: no normal traffic, only taken over
+  when the primary fails. Failover happens **only for retryable errors** (connect /
+  timeout / 5xx / 429), at most one cross-provider hop; client 4xx passes through
+  verbatim. Each hop is recorded as a `retry_event` on the request.
 - **API-key auth.** Client keys are stored SHA-256 hashed — the plaintext is shown once
   at seed time and never persisted. Upstream provider keys are sealed at rest with
   AES-256-GCM.
-- **Alias routing.** A client-facing model alias resolves to a provider + upstream model
-  row, so callers never need to know provider names.
 - **Metering.** `prompt_tokens`, `completion_tokens`, and `cost_usd` (6 decimal places)
   are computed per request from the alias price table (USD per 1M tokens). If the
   upstream omits `usage`, tokens are estimated from character count and the row is
   flagged `estimated = true`.
 - **SQLite persistence** (WAL mode, pure Go driver, no CGO): `providers`, `models`,
-  `api_keys`, `requests`, `traces`, `idempotency`.
+  `model_targets`, `api_keys`, `requests`, `traces`, `idempotency`.
 - **Health check.** `GET /healthz` → `{"ok":true}`.
 
 ## Roadmap
@@ -44,9 +48,10 @@ English | [简体中文](README.zh-CN.md)
 | Area | Status |
 |---|---|
 | Streaming (`stream: true`) | ✅ implemented (M2a) |
-| Multiple upstreams, weights, failover | Milestone 2b |
+| Multiple upstreams, weights, failover | ✅ implemented (M2b part 1) |
 | Quota / RPM enforcement | Milestone 2b |
 | Anthropic, DashScope adapters | Milestone 2b |
+| Retry with backoff | Milestone 3 |
 | Trace replay, Prometheus metrics | Milestone 3 |
 | Web console (Vue 3) | Milestone 4 |
 | Admin API | not started — providers/keys are seeded from a YAML file |
