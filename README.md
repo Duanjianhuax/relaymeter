@@ -32,6 +32,11 @@ English | [简体中文](README.zh-CN.md)
   when the primary fails. Failover happens **only for retryable errors** (connect /
   timeout / 5xx / 429), at most one cross-provider hop; client 4xx passes through
   verbatim. Each hop is recorded as a `retry_event` on the request.
+  **Caveat — 429 amplification:** a 429 (rate limited) is retryable, so it triggers
+  failover to the standby. If both targets share the same upstream quota, that turns
+  one client request into two upstream calls and can *worsen* the rate limiting.
+  This is the classic retry-amplification trade-off, not a bug; configure standbys on
+  distinct quotas if that matters.
 - **API-key auth.** Client keys are stored SHA-256 hashed — the plaintext is shown once
   at seed time and never persisted. Upstream provider keys are sealed at rest with
   AES-256-GCM.

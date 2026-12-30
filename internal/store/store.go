@@ -46,7 +46,97 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if _, err := db.ExecContext(ctx, targetsSQL); err != nil {
 		return nil, fmt.Errorf("migrate 0002: %w", err)
 	}
-	return &Store{db: db}, nil
+	s := &Store{db: db}
+	if err := s.migrate(ctx); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return s, nil
+}
+
+// migrate applies idempotent forward-migrations that CREATE IF NOT EXISTS
+// cannot express. It is safe to run on every startup and handles both a fresh
+// database and one created by an earlier milestone (M1/M2a).
+func (s *Store) migrate(ctx context.Context) error {
+	// requests.retry_events was added in M2b. Fresh databases already have it
+	// via 0001; older ones need the column added.
+	hasRetry, err := s.columnExists(ctx, "requests", "retry_events")
+	if err != nil {
+		return err
+	}
+	if !hasRetry {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE requests ADD COLUMN retry_events TEXT`); err != nil {
+			return fmt.Errorf("add requests.retry_events: %w", err)
+		}
+	}
+
+	// Pre-M2b `models` carried provider_id/upstream_model (one provider per
+	// alias). M2b moved those into model_targets. If the legacy columns are
+	// still present, backfill model_targets (weight 1, preserving enabled) and
+	// rebuild models to hold only alias prices.
+	legacy, err := s.columnExists(ctx, "models", "provider_id")
+	if err != nil {
+		return err
+	}
+	if !legacy {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO model_targets(alias,provider_id,upstream_model,weight,enabled)
+SELECT alias,provider_id,upstream_model,1,enabled FROM models`); err != nil {
+		return fmt.Errorf("backfill model_targets: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE models_new (
+		alias        TEXT PRIMARY KEY,
+		input_price  REAL NOT NULL,
+		output_price REAL NOT NULL,
+		enabled      INTEGER NOT NULL DEFAULT 1
+	)`); err != nil {
+		return fmt.Errorf("create models_new: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO models_new(alias,input_price,output_price,enabled)
+SELECT alias,input_price,output_price,enabled FROM models`); err != nil {
+		return fmt.Errorf("copy prices: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE models`); err != nil {
+		return fmt.Errorf("drop models: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE models_new RENAME TO models`); err != nil {
+		return fmt.Errorf("rename models_new: %w", err)
+	}
+	return tx.Commit()
+}
+
+// columnExists reports whether table has the given column.
+func (s *Store) columnExists(ctx context.Context, table, column string) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			ctype     string
+			notnull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // Close releases the database handle.
