@@ -1,0 +1,256 @@
+// Package store is the SQLite persistence layer: hand-written SQL over
+// database/sql with modernc.org/sqlite (CGO-free), no ORM.
+package store
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed migrations/0001_init.sql
+var initSQL string
+
+// ErrNotFound is returned by single-row lookups that miss.
+var ErrNotFound = errors.New("not found")
+
+// Store wraps the SQLite handle.
+type Store struct {
+	db *sql.DB
+}
+
+// Open opens (and migrates) the SQLite database at path.
+func Open(ctx context.Context, path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// modernc sqlite is safe for concurrent use but a single writer avoids
+	// SQLITE_BUSY storms; readers still parallelize under WAL.
+	db.SetMaxOpenConns(1)
+	if err := db.PingContext(ctx); err != nil {
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, initSQL); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+// Close releases the database handle.
+func (s *Store) Close() error { return s.db.Close() }
+
+// Ping verifies connectivity (used by /healthz in tests).
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
+// ---- providers ----
+
+func (s *Store) UpsertProvider(ctx context.Context, p Provider) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO providers(id,name,type,base_url,api_key_enc,weight,enabled,created_at)
+VALUES(?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET
+  name=excluded.name, type=excluded.type, base_url=excluded.base_url,
+  api_key_enc=excluded.api_key_enc, weight=excluded.weight, enabled=excluded.enabled`,
+		p.ID, p.Name, p.Type, p.BaseURL, p.APIKeyEnc, p.Weight, boolInt(p.Enabled), p.CreatedAt.Unix())
+	return err
+}
+
+func (s *Store) GetProvider(ctx context.Context, id string) (Provider, error) {
+	return scanProvider(s.db.QueryRowContext(ctx, `
+SELECT id,name,type,base_url,api_key_enc,weight,enabled,created_at FROM providers WHERE id=?`, id))
+}
+
+func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id,name,type,base_url,api_key_enc,weight,enabled,created_at FROM providers ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Provider
+	for rows.Next() {
+		p, err := scanProvider(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func scanProvider(sc interface{ Scan(...any) error }) (Provider, error) {
+	var p Provider
+	var enabled int
+	var created int64
+	err := sc.Scan(&p.ID, &p.Name, &p.Type, &p.BaseURL, &p.APIKeyEnc, &p.Weight, &enabled, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return p, ErrNotFound
+	}
+	if err != nil {
+		return p, err
+	}
+	p.Enabled = enabled == 1
+	p.CreatedAt = time.Unix(created, 0)
+	return p, nil
+}
+
+// ---- models ----
+
+func (s *Store) UpsertModel(ctx context.Context, m Model) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO models(alias,provider_id,upstream_model,input_price,output_price,enabled)
+VALUES(?,?,?,?,?,?)
+ON CONFLICT(alias) DO UPDATE SET
+  provider_id=excluded.provider_id, upstream_model=excluded.upstream_model,
+  input_price=excluded.input_price, output_price=excluded.output_price,
+  enabled=excluded.enabled`,
+		m.Alias, m.ProviderID, m.UpstreamModel, m.InputPrice, m.OutputPrice, boolInt(m.Enabled))
+	return err
+}
+
+func (s *Store) GetModel(ctx context.Context, alias string) (Model, error) {
+	var m Model
+	var enabled int
+	err := s.db.QueryRowContext(ctx, `
+SELECT alias,provider_id,upstream_model,input_price,output_price,enabled FROM models WHERE alias=?`, alias).
+		Scan(&m.Alias, &m.ProviderID, &m.UpstreamModel, &m.InputPrice, &m.OutputPrice, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return m, ErrNotFound
+	}
+	if err != nil {
+		return m, err
+	}
+	m.Enabled = enabled == 1
+	return m, nil
+}
+
+func (s *Store) ListModels(ctx context.Context) ([]Model, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT alias,provider_id,upstream_model,input_price,output_price,enabled FROM models ORDER BY alias`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Model
+	for rows.Next() {
+		var m Model
+		var enabled int
+		if err := rows.Scan(&m.Alias, &m.ProviderID, &m.UpstreamModel, &m.InputPrice, &m.OutputPrice, &enabled); err != nil {
+			return nil, err
+		}
+		m.Enabled = enabled == 1
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ---- api keys ----
+
+func (s *Store) UpsertKey(ctx context.Context, k APIKey) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO api_keys(id,key_hash,name,tenant,rpm_limit,daily_budget_usd,enabled,created_at)
+VALUES(?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET
+  key_hash=excluded.key_hash, name=excluded.name, tenant=excluded.tenant,
+  rpm_limit=excluded.rpm_limit, daily_budget_usd=excluded.daily_budget_usd,
+  enabled=excluded.enabled`,
+		k.ID, k.KeyHash, k.Name, k.Tenant, k.RPMLimit, k.DailyBudgetUSD, boolInt(k.Enabled), k.CreatedAt.Unix())
+	return err
+}
+
+func (s *Store) GetKeyByHash(ctx context.Context, hash string) (APIKey, error) {
+	var k APIKey
+	var enabled int
+	var created int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT id,key_hash,name,tenant,rpm_limit,daily_budget_usd,enabled,created_at
+FROM api_keys WHERE key_hash=?`, hash).
+		Scan(&k.ID, &k.KeyHash, &k.Name, &k.Tenant, &k.RPMLimit, &k.DailyBudgetUSD, &enabled, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return k, ErrNotFound
+	}
+	if err != nil {
+		return k, err
+	}
+	k.Enabled = enabled == 1
+	k.CreatedAt = time.Unix(created, 0)
+	return k, nil
+}
+
+// CountKeys returns the number of stored keys (used by bootstrap dedupe).
+func (s *Store) CountKeys(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM api_keys`).Scan(&n)
+	return n, err
+}
+
+// ---- requests / usage ----
+
+func (s *Store) InsertRequest(ctx context.Context, r RequestRow) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO requests(id,key_id,tenant,alias,provider_id,upstream_model,status,http_status,stream,
+  prompt_tokens,completion_tokens,estimated,cost_usd,ttfb_ms,total_ms,retry_count,error_code,created_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.ID, r.KeyID, r.Tenant, r.Alias, r.ProviderID, r.UpstreamModel, r.Status, r.HTTPStatus, boolInt(r.Stream),
+		r.PromptTokens, r.CompletionTokens, boolInt(r.Estimated), r.CostUSD, r.TTFBMs, r.TotalMs, r.RetryCount, r.ErrorCode, r.CreatedAt.Unix())
+	return err
+}
+
+// SumCostSince returns the summed cost for a key since the given time
+// (inclusive), used for daily-budget enforcement.
+func (s *Store) SumCostSince(ctx context.Context, keyID string, since time.Time) (float64, error) {
+	var sum sql.NullFloat64
+	err := s.db.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(cost_usd),0) FROM requests WHERE key_id=? AND created_at>=?`,
+		keyID, since.Unix()).Scan(&sum)
+	if err != nil {
+		return 0, err
+	}
+	return sum.Float64, nil
+}
+
+// Usage aggregates requests by day|provider|alias over [from, to).
+func (s *Store) Usage(ctx context.Context, from, to time.Time, groupBy string) ([]UsageBucket, error) {
+	var expr string
+	switch groupBy {
+	case "day":
+		expr = "strftime('%Y-%m-%d', created_at, 'unixepoch')"
+	case "provider":
+		expr = "provider_id"
+	case "alias":
+		expr = "alias"
+	default:
+		return nil, fmt.Errorf("invalid group_by %q (day|provider|alias)", groupBy)
+	}
+	q := fmt.Sprintf(`
+SELECT %s AS bucket, count(*), COALESCE(SUM(prompt_tokens),0),
+       COALESCE(SUM(completion_tokens),0), COALESCE(SUM(cost_usd),0)
+FROM requests WHERE created_at>=? AND created_at<? GROUP BY bucket ORDER BY bucket`, expr)
+	rows, err := s.db.QueryContext(ctx, q, from.Unix(), to.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UsageBucket
+	for rows.Next() {
+		var b UsageBucket
+		if err := rows.Scan(&b.Bucket, &b.Requests, &b.PromptTokens, &b.CompletionTokens, &b.CostUSD); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

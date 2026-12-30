@@ -1,0 +1,26 @@
+# Example bootstrap: seeds one provider, one alias and one demo key.
+# Copy to bootstrap.yaml and fill in real values, then set LLMRELAY_BOOTSTRAP.
+# Never commit real keys — this file is a template only.
+providers:
+  - id: deepseek
+    name: DeepSeek
+    type: openai          # openai | anthropic | dashscope
+    base_url: https://api.deepseek.com
+    api_key: sk-REPLACE_ME
+    weight: 1
+    enabled: true
+
+models:
+  - alias: chat-fast          # the model id clients send
+    provider_id: deepseek
+    upstream_model: deepseek-chat
+    input_price: 0.27         # USD / 1M input tokens
+    output_price: 1.10        # USD / 1M output tokens
+    enabled: true
+
+keys:
+  - name: demo
+    tenant: demo
+    key: sk-demo-REPLACE_ME   # returned once; store hashed
+    rpm_limit: 60
+    daily_budget_usd: 5

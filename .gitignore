@@ -1,0 +1,10 @@
+# Secrets and local artifacts
+.env
+*.db
+*.db-shm
+*.db-wal
+llmrelay
+web/node_modules/
+web/dist/
+dist/
+coverage.out
