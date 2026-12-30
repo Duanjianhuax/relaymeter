@@ -10,6 +10,8 @@ func NewClient(kind, baseURL, apiKey string) Client {
 	switch strings.ToLower(kind) {
 	case "anthropic":
 		return NewAnthropic(baseURL, apiKey)
+	case "dashscope":
+		return NewDashScope(baseURL, apiKey)
 	default:
 		return NewOpenAICompat(baseURL, apiKey)
 	}

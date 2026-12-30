@@ -9,6 +9,23 @@ providers:
     api_key: sk-REPLACE_ME
     weight: 1
     enabled: true
+  # Native Anthropic Messages API (translated to OpenAI shapes by the gateway).
+  - id: claude
+    name: Anthropic
+    type: anthropic
+    base_url: https://api.anthropic.com
+    api_key: sk-ant-REPLACE_ME
+    weight: 1
+    enabled: false
+  # Native DashScope generation API. For the OpenAI "compatible mode" instead,
+  # use type: openai with base_url .../compatible-mode.
+  - id: qwen
+    name: DashScope
+    type: dashscope
+    base_url: https://dashscope.aliyuncs.com
+    api_key: sk-REPLACE_ME
+    weight: 1
+    enabled: false
   - id: backup
     name: Backup provider
     type: openai
