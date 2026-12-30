@@ -213,7 +213,7 @@ func (h *Handler) completeWithFailover(r *http.Request, alias string, raw []byte
 			lastErr = err
 			break
 		}
-		client := provider.NewOpenAICompat(cand.Provider.BaseURL, string(apiKey))
+		client := provider.NewClient(cand.Provider.Type, cand.Provider.BaseURL, string(apiKey))
 		res, err := client.Complete(r.Context(), provider.ChatRequest{
 			Model:       alias,
 			UpstreamMod: cand.Target.UpstreamModel,

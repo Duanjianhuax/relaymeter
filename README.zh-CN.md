@@ -4,10 +4,10 @@
 
 [English](README.md) | 简体中文
 
-> **当前状态：M2b（第 1–2 部分）—— 多上游路由 + 故障转移 + 按 Key 配额。** 一个模型别名
-> 可由多个 provider 按权重服务（平滑加权轮询），并可用 `weight=0` 的备用 provider 在主侧失败时
-> 接管；每个 API Key 有 RPM 窗口与每日预算。Anthropic / DashScope 适配器与带退避的重试仍未做。
-> 剩余缺口都在「路线图」里写明，不留隐含窟窿。
+> **当前状态：M2b（第 1–3 部分）—— 多上游路由 + 故障转移 + 按 Key 配额 + Anthropic 适配器。**
+> 一个模型别名可由多个 provider 按权重服务（平滑加权轮询），并可用 `weight=0` 的备用 provider
+> 在主侧失败时接管；每个 API Key 有 RPM 窗口与每日预算；原生 Anthropic（Messages API）适配器已接入。
+> DashScope 适配器与带退避的重试仍未做。剩余缺口都在「路线图」里写明，不留隐含窟窿。
 
 ## 已经能做什么
 
@@ -44,6 +44,12 @@
   若只想要真实上游调用量，请排除 `error_code IN ('rate_limited', 'quota_exceeded')`。
 - **SQLite 持久化**（WAL、纯 Go 驱动、无 CGO）：`providers`、`models`、`model_targets`、
   `api_keys`、`requests`、`traces`、`idempotency` 七张表。
+- **Provider 适配器。** OpenAI 兼容（默认）与 Anthropic（Messages API）。Anthropic 适配器
+  双向翻译——请求（system 提到顶层 `system`、`max_tokens` 填默认值）与响应（content blocks
+  → `choices[].message`、`stop_reason` → `finish_reason`）。其**流式被翻译成 OpenAI 的 chunk
+  帧**（`message_start` / `content_block_delta` / `message_delta` → 带 `choices[].delta` 的
+  `chat.completion.chunk`），所以用 OpenAI SDK 的客户端收到的是普通 SSE 流；`usage` 由
+  `message_start`（输入）与 `message_delta`（输出）两处拼出。
 - **健康检查。** `GET /healthz` → `{"ok":true}`。
 
 ## 路线图
@@ -53,7 +59,8 @@
 | 流式（`stream: true`） | ✅ 已实现（M2a） |
 | 多上游、权重、故障转移 | ✅ 已实现（M2b 第 1 部分） |
 | 配额 / RPM 限流 | ✅ 已实现（M2b 第 2 部分） |
-| Anthropic、DashScope 适配器 | M2b |
+| Anthropic 适配器 | ✅ 已实现（M2b 第 3 部分） |
+| DashScope 适配器 | M2b |
 | 带退避的重试 | M3 |
 | Trace 回放、Prometheus 指标 | M3 |
 | Web 控制台（Vue 3） | M4 |

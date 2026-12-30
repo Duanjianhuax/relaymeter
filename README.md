@@ -5,10 +5,11 @@ records per-request token usage and USD cost.
 
 English | [简体中文](README.zh-CN.md)
 
-> **Status: M2b (parts 1–2) — multi-upstream routing, failover, and per-key quota.**
-> One model alias can be served by several providers with weights (smooth weighted
-> round-robin) and a standby (weight 0) taken over on primary failure. Each API key
-> has an RPM window and a daily budget. The Anthropic / DashScope adapters and
+> **Status: M2b (parts 1–3) — multi-upstream routing, failover, per-key quota, and
+> an Anthropic adapter.** One model alias can be served by several providers with
+> weights (smooth weighted round-robin) and a standby (weight 0) taken over on
+> primary failure. Each API key has an RPM window and a daily budget. The native
+> Anthropic (Messages API) adapter is in; the DashScope adapter and
 > retries-with-backoff are still pending. Remaining gaps are in the
 > [Roadmap](#roadmap) — nothing is left implicit.
 
@@ -63,6 +64,14 @@ English | [简体中文](README.zh-CN.md)
   'quota_exceeded')` if you want actual upstream call volume.
 - **SQLite persistence** (WAL mode, pure Go driver, no CGO): `providers`, `models`,
   `model_targets`, `api_keys`, `requests`, `traces`, `idempotency`.
+- **Provider adapters.** OpenAI-compatible (default) and Anthropic
+  (Messages API). The Anthropic adapter translates both directions — requests
+  (system → top-level `system`, `max_tokens` defaulted) and responses (content
+  blocks → `choices[].message`, `stop_reason` → `finish_reason`). Its **stream
+  is translated into OpenAI chunk frames** (`message_start` / `content_block_delta`
+  / `message_delta` → `chat.completion.chunk` with `choices[].delta`), so an
+  OpenAI SDK client receives a normal SSE stream; usage is assembled from
+  `message_start` (input) and `message_delta` (output).
 - **Health check.** `GET /healthz` → `{"ok":true}`.
 
 ## Roadmap
@@ -72,7 +81,8 @@ English | [简体中文](README.zh-CN.md)
 | Streaming (`stream: true`) | ✅ implemented (M2a) |
 | Multiple upstreams, weights, failover | ✅ implemented (M2b part 1) |
 | Quota / RPM enforcement | ✅ implemented (M2b part 2) |
-| Anthropic, DashScope adapters | Milestone 2b |
+| Anthropic adapter | ✅ implemented (M2b part 3) |
+| DashScope adapter | Milestone 2b |
 | Retry with backoff | Milestone 3 |
 | Trace replay, Prometheus metrics | Milestone 3 |
 | Web console (Vue 3) | Milestone 4 |

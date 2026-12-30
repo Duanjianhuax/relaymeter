@@ -33,16 +33,22 @@ type OpenAICompat struct {
 // adapter appends /v1/chat/completions unless it already ends with
 // /chat/completions.
 func NewOpenAICompat(baseURL, apiKey string) *OpenAICompat {
-	dialer := &net.Dialer{Timeout: connTimeout}
 	return &OpenAICompat{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
-		HTTP: &http.Client{
-			Transport: &http.Transport{
-				DialContext:         dialer.DialContext,
-				TLSHandshakeTimeout: connTimeout,
-				ForceAttemptHTTP2:   true,
-			},
+		HTTP:    defaultHTTPClient(),
+	}
+}
+
+// defaultHTTPClient is the transport shared by all adapters: bounded connect
+// and TLS handshake, HTTP/2 attempted.
+func defaultHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: connTimeout}
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext:         dialer.DialContext,
+			TLSHandshakeTimeout: connTimeout,
+			ForceAttemptHTTP2:   true,
 		},
 	}
 }

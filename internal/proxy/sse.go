@@ -37,7 +37,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store
 			h.Log.Error("unseal provider key failed", "provider", c.Provider.ID, "err", err)
 			break
 		}
-		client := provider.NewOpenAICompat(c.Provider.BaseURL, string(apiKey))
+		client := provider.NewClient(c.Provider.Type, c.Provider.BaseURL, string(apiKey))
 		s, err := client.Stream(r.Context(), provider.ChatRequest{
 			Model:       alias,
 			UpstreamMod: c.Target.UpstreamModel,
