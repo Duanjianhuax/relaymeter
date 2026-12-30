@@ -3,7 +3,7 @@ package metering
 import (
 	"testing"
 
-	"github.com/Duanjianhuax/llmrelay/internal/provider"
+	"github.com/Duanjianhuax/relaymeter/internal/provider"
 )
 
 func TestComputeFromUsage(t *testing.T) {

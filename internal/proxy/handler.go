@@ -16,10 +16,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Duanjianhuax/llmrelay/internal/metering"
-	"github.com/Duanjianhuax/llmrelay/internal/provider"
-	"github.com/Duanjianhuax/llmrelay/internal/router"
-	"github.com/Duanjianhuax/llmrelay/internal/store"
+	"github.com/Duanjianhuax/relaymeter/internal/metering"
+	"github.com/Duanjianhuax/relaymeter/internal/provider"
+	"github.com/Duanjianhuax/relaymeter/internal/router"
+	"github.com/Duanjianhuax/relaymeter/internal/store"
 )
 
 // maxBody caps the client request body (LLM prompts are sizable but bounded).
@@ -77,7 +77,7 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	data := make([]model, 0, len(aliases))
 	for _, a := range aliases {
-		data = append(data, model{ID: a, Object: "model", OwnedBy: "llmrelay"})
+		data = append(data, model{ID: a, Object: "model", OwnedBy: "relaymeter"})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
@@ -256,7 +256,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]any{
-		"error": map[string]any{"message": msg, "type": "llmrelay_error", "code": code},
+		"error": map[string]any{"message": msg, "type": "relaymeter_error", "code": code},
 	})
 }
 

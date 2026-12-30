@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Duanjianhuax/llmrelay/internal/cryptoutil"
-	"github.com/Duanjianhuax/llmrelay/internal/router"
-	"github.com/Duanjianhuax/llmrelay/internal/store"
+	"github.com/Duanjianhuax/relaymeter/internal/cryptoutil"
+	"github.com/Duanjianhuax/relaymeter/internal/router"
+	"github.com/Duanjianhuax/relaymeter/internal/store"
 )
 
 const aesKey = "0123456789abcdef0123456789abcdef" // 32 bytes

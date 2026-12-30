@@ -1,4 +1,4 @@
-module github.com/Duanjianhuax/llmrelay
+module github.com/Duanjianhuax/relaymeter
 
 go 1.27.5
 

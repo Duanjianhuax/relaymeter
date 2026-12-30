@@ -7,8 +7,8 @@ import (
 	"math"
 	"unicode/utf8"
 
-	"github.com/Duanjianhuax/llmrelay/internal/provider"
-	"github.com/Duanjianhuax/llmrelay/internal/store"
+	"github.com/Duanjianhuax/relaymeter/internal/provider"
+	"github.com/Duanjianhuax/relaymeter/internal/store"
 )
 
 // Cost is the metered result of one request.

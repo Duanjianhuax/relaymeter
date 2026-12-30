@@ -15,14 +15,14 @@ import (
 // start so the data plane is usable without an admin UI (added in a later
 // milestone).
 type Config struct {
-	ListenAddr string // LLMRELAY_LISTEN_ADDR, default :8080
-	AdminAddr  string // LLMRELAY_ADMIN_ADDR, default 127.0.0.1:9090 (unused until M3)
-	AdminToken string // LLMRELAY_ADMIN_TOKEN (unused until M3)
-	DBPath     string // LLMRELAY_DB_PATH, default ./llmrelay.db
-	LogLevel   string // LLMRELAY_LOG_LEVEL, default info
-	EncKey     []byte // decoded AES-GCM key (16/24/32 bytes) from LLMRELAY_ENC_KEY
+	ListenAddr string // RELAYMETER_LISTEN_ADDR, default :8080
+	AdminAddr  string // RELAYMETER_ADMIN_ADDR, default 127.0.0.1:9090 (unused until M3)
+	AdminToken string // RELAYMETER_ADMIN_TOKEN (unused until M3)
+	DBPath     string // RELAYMETER_DB_PATH, default ./relaymeter.db
+	LogLevel   string // RELAYMETER_LOG_LEVEL, default info
+	EncKey     []byte // decoded AES-GCM key (16/24/32 bytes) from RELAYMETER_ENC_KEY
 
-	Bootstrap Bootstrap // parsed from LLMRELAY_BOOTSTRAP yaml file, optional
+	Bootstrap Bootstrap // parsed from RELAYMETER_BOOTSTRAP yaml file, optional
 }
 
 // Bootstrap is the optional seed file. It is applied idempotently at startup:
@@ -64,24 +64,24 @@ type KeySeed struct {
 // returns a ready Config or a descriptive error naming the missing env var.
 func Load() (*Config, error) {
 	c := &Config{
-		ListenAddr: env("LLMRELAY_LISTEN_ADDR", ":8080"),
-		AdminAddr:  env("LLMRELAY_ADMIN_ADDR", "127.0.0.1:9090"),
-		AdminToken: os.Getenv("LLMRELAY_ADMIN_TOKEN"),
-		DBPath:     env("LLMRELAY_DB_PATH", "./llmrelay.db"),
-		LogLevel:   env("LLMRELAY_LOG_LEVEL", "info"),
+		ListenAddr: env("RELAYMETER_LISTEN_ADDR", ":8080"),
+		AdminAddr:  env("RELAYMETER_ADMIN_ADDR", "127.0.0.1:9090"),
+		AdminToken: os.Getenv("RELAYMETER_ADMIN_TOKEN"),
+		DBPath:     env("RELAYMETER_DB_PATH", "./relaymeter.db"),
+		LogLevel:   env("RELAYMETER_LOG_LEVEL", "info"),
 	}
 
-	rawKey := os.Getenv("LLMRELAY_ENC_KEY")
+	rawKey := os.Getenv("RELAYMETER_ENC_KEY")
 	if rawKey == "" {
-		return nil, fmt.Errorf("missing required env LLMRELAY_ENC_KEY (32-byte key; raw, base64 or hex)")
+		return nil, fmt.Errorf("missing required env RELAYMETER_ENC_KEY (32-byte key; raw, base64 or hex)")
 	}
 	key, err := decodeKey(rawKey)
 	if err != nil {
-		return nil, fmt.Errorf("invalid LLMRELAY_ENC_KEY: %w", err)
+		return nil, fmt.Errorf("invalid RELAYMETER_ENC_KEY: %w", err)
 	}
 	c.EncKey = key
 
-	if path := os.Getenv("LLMRELAY_BOOTSTRAP"); path != "" {
+	if path := os.Getenv("RELAYMETER_BOOTSTRAP"); path != "" {
 		b, err := loadBootstrap(path, c.EncKey)
 		if err != nil {
 			return nil, fmt.Errorf("loading bootstrap %q: %w", path, err)

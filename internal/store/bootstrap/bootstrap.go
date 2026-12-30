@@ -12,9 +12,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/Duanjianhuax/llmrelay/internal/config"
-	"github.com/Duanjianhuax/llmrelay/internal/cryptoutil"
-	"github.com/Duanjianhuax/llmrelay/internal/store"
+	"github.com/Duanjianhuax/relaymeter/internal/config"
+	"github.com/Duanjianhuax/relaymeter/internal/cryptoutil"
+	"github.com/Duanjianhuax/relaymeter/internal/store"
 )
 
 // Apply writes the bootstrap data into s. The sealer encrypts provider keys.

@@ -7,7 +7,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/Duanjianhuax/llmrelay/internal/store"
+	"github.com/Duanjianhuax/relaymeter/internal/store"
 )
 
 // ErrUnknownModel is returned when an alias does not exist or is disabled.

@@ -1,5 +1,5 @@
 # Example bootstrap: seeds one provider, one alias and one demo key.
-# Copy to bootstrap.yaml and fill in real values, then set LLMRELAY_BOOTSTRAP.
+# Copy to bootstrap.yaml and fill in real values, then set RELAYMETER_BOOTSTRAP.
 # Never commit real keys — this file is a template only.
 providers:
   - id: deepseek

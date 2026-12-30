@@ -1,13 +1,13 @@
-BINARY := llmrelay
+BINARY := relaymeter
 VERSION ?= dev
 
 .PHONY: build run test cover lint vet tidy clean web docker
 
 build:
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o $(BINARY) ./cmd/llmrelay
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o $(BINARY) ./cmd/relaymeter
 
 run:
-	go run ./cmd/llmrelay
+	go run ./cmd/relaymeter
 
 test:
 	go test ./...

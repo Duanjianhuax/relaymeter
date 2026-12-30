@@ -1,4 +1,4 @@
--- 0001_init.sql — llmrelay V1 schema
+-- 0001_init.sql — relaymeter V1 schema
 CREATE TABLE IF NOT EXISTS providers (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
