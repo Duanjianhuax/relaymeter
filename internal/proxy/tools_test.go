@@ -64,7 +64,7 @@ func setupMultiWithTypes(t *testing.T, targets []store.ModelTarget, types map[st
 		ID: "k1", KeyHash: hex.EncodeToString(sum[:]), Tenant: "t",
 		RPMLimit: 1000, DailyBudgetUSD: 5, Enabled: true, CreatedAt: time.Now(),
 	})
-	h := &Handler{Store: st, Router: router.New(st), Sealer: sealer, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	h := &Handler{Store: st, Router: router.New(st), Sealer: sealer, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Sleep: func(time.Duration) {}}
 	return h, plainKey
 }
 
@@ -191,8 +191,10 @@ func TestToolsNoFailoverOntoAnthropic(t *testing.T) {
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("status=%d, want 502 (primary 500, standby filtered out)", rec.Code)
 	}
-	if primaryHits != 1 {
-		t.Fatalf("primary hits=%d, want 1", primaryHits)
+	// Only the openai primary survives the tools filter; with no second
+	// candidate it is retried within budget → 3 attempts total.
+	if primaryHits != 3 {
+		t.Fatalf("primary hits=%d, want 3 (retried in place, no standby)", primaryHits)
 	}
 	if standbyHits != 0 {
 		t.Fatalf("standby (anthropic) must NOT be tried for tools, hits=%d", standbyHits)

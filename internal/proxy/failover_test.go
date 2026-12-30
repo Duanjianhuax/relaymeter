@@ -56,7 +56,7 @@ func setupMulti(t *testing.T, targets []store.ModelTarget, upstreams map[string]
 		ID: "k1", KeyHash: hex.EncodeToString(sum[:]), Tenant: "t",
 		RPMLimit: 1000, DailyBudgetUSD: 5, Enabled: true, CreatedAt: time.Now(),
 	})
-	h := &Handler{Store: st, Router: router.New(st), Sealer: sealer, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	h := &Handler{Store: st, Router: router.New(st), Sealer: sealer, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Sleep: func(time.Duration) {}}
 	return h, plainKey
 }
 
@@ -99,17 +99,16 @@ func TestFailoverOnPrimary5xx(t *testing.T) {
 	if row.Status != "ok" || row.ProviderID != "standby" {
 		t.Fatalf("final provider should be standby with ok: %+v", row)
 	}
+	// New T1 semantics: retry_count == number of extra attempts == len(events).
+	// "primary 500 -> standby 200" is exactly one retry, recorded as one ok event.
 	if row.RetryCount != 1 {
-		t.Fatalf("retry_count=%d, want 1 (one failed hop)", row.RetryCount)
+		t.Fatalf("retry_count=%d, want 1 (one retry: the standby attempt)", row.RetryCount)
 	}
-	if len(row.RetryEvents) < 2 {
-		t.Fatalf("want ≥2 retry events (primary failed, standby succeed), got %+v", row.RetryEvents)
+	if len(row.RetryEvents) != 1 {
+		t.Fatalf("want exactly 1 retry event, got %+v", row.RetryEvents)
 	}
-	if row.RetryEvents[0].Outcome != "failed" || row.RetryEvents[0].Provider != "primary" {
-		t.Fatalf("first event should be primary failure: %+v", row.RetryEvents[0])
-	}
-	if row.RetryEvents[len(row.RetryEvents)-1].Outcome != "succeed" {
-		t.Fatalf("last event should be succeed: %+v", row.RetryEvents)
+	if row.RetryEvents[0].Outcome != "ok" || row.RetryEvents[0].Provider != "standby" {
+		t.Fatalf("the retry event should be the successful standby attempt: %+v", row.RetryEvents[0])
 	}
 }
 

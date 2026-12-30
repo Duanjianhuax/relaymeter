@@ -77,8 +77,12 @@ type RequestRow struct {
 	TotalMs          int
 	RetryCount       int
 	ErrorCode        string
-	RetryEvents      []RetryEvent // failover/retry hops (M2b), nil when none
-	CreatedAt        time.Time
+	// RetryEvents records only the failed attempts of this request — one event
+	// per retry (so N attempts → N-1 events). The final successful hop is NOT
+	// recorded here; it is carried by T4's traces.events "done" event, whose
+	// provider must be the provider that ultimately succeeded (never blank).
+	RetryEvents []RetryEvent // failover/retry hops (M2b), nil when none
+	CreatedAt   time.Time
 }
 
 // RetryEvent is one failover/retry hop recorded for trace replay. The column

@@ -68,7 +68,8 @@
 | Anthropic 适配器 | ✅ 已实现（M2b 第 3 部分） |
 | DashScope 适配器 | ✅ 已实现（M2b 第 3 部分） |
 | Tool / function calling | 仅 openai 型上游透传；anthropic / dashscope 返回 `400 unsupported_parameter` |
-| 带退避的重试 | M3 |
+| 带退避的重试、尝试总预算 | ✅ 已实现（M3 第 1 部分） |
+| 熔断 | M3 |
 | Trace 回放、Prometheus 指标 | M3 |
 | Web 控制台（Vue 3） | M4 |
 | Admin API | 未开始 —— provider/密钥目前用 YAML 种子文件写入 |

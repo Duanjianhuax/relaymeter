@@ -93,7 +93,8 @@ English | [简体中文](README.zh-CN.md)
 | Anthropic adapter | ✅ implemented (M2b part 3) |
 | DashScope adapter | ✅ implemented (M2b part 3) |
 | Tool / function calling | openai-type upstreams only — passthrough; anthropic / dashscope return `400 unsupported_parameter` |
-| Retry with backoff | Milestone 3 |
+| Retry with backoff, attempt budget | ✅ implemented (M3 part 1) |
+| Circuit breaker | Milestone 3 |
 | Trace replay, Prometheus metrics | Milestone 3 |
 | Web console (Vue 3) | Milestone 4 |
 | Admin API | not started — providers/keys are seeded from a YAML file |

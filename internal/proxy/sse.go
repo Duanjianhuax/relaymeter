@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -17,28 +18,18 @@ import (
 // client), forwards each frame as it arrives, meters usage as the stream is
 // parsed, and records the request even when the client disconnects mid-stream.
 func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store.APIKey, reqID, alias string, raw []byte, cands []router.Candidate, start time.Time) {
-	// Open a stream, failing over on retryable errors — but only before any
-	// response bytes are written. Once a session is live we commit to it.
-	var (
-		sess    provider.StreamSession
-		cand    router.Candidate
-		events  []store.RetryEvent
-		openErr error
-	)
-	for i, c := range cands {
-		if i >= maxFailoverAttempts {
-			break
-		}
-		cand = c
-		attemptStart := h.now()
+	// Open a stream, retrying / failing over only before any response bytes are
+	// written. Once a session is live we commit to it — no retry after the first
+	// frame (see the firstOut guard below).
+	var sess provider.StreamSession
+	cand, events, openErr := h.runWithRetry(r.Context(), cands, func(ctx context.Context, c router.Candidate) error {
 		apiKey, err := h.Sealer.Open(c.Provider.APIKeyEnc)
 		if err != nil {
-			openErr = err
 			h.Log.Error("unseal provider key failed", "provider", c.Provider.ID, "err", err)
-			break
+			return err
 		}
 		client := provider.NewClient(c.Provider.Type, c.Provider.BaseURL, string(apiKey))
-		s, err := client.Stream(r.Context(), provider.ChatRequest{
+		s, err := client.Stream(ctx, provider.ChatRequest{
 			Model:       alias,
 			UpstreamMod: c.Target.UpstreamModel,
 			Stream:      true,
@@ -46,26 +37,12 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store
 		})
 		if err == nil {
 			sess = s
-			if i > 0 {
-				events = append(events, store.RetryEvent{
-					Attempt: i + 1, Provider: c.Provider.ID,
-					ElapsedMs: elapsedMs(attemptStart, h.now()), Outcome: "succeed",
-				})
-			}
-			break
 		}
-		openErr = err
-		events = append(events, store.RetryEvent{
-			Attempt: i + 1, Provider: c.Provider.ID, Error: errKindName(err),
-			ElapsedMs: elapsedMs(attemptStart, h.now()), Outcome: "failed",
-		})
-		h.Log.Warn("upstream stream open failed", "provider", c.Provider.ID, "kind", errKindName(err))
-		if !retryable(err) || i == len(cands)-1 {
-			break
-		}
-	}
+		return err
+	})
 	if sess == nil {
-		h.recordErr(key, reqID, alias, cand, events, httpStatusFor(openErr), errCodeFor(openErr), start)
+		status, code := statusForErr(openErr)
+		h.recordErr(key, reqID, alias, cand, events, status, code, start)
 		writeUpstreamError(w, openErr)
 		return
 	}
@@ -147,7 +124,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store
 		CostUSD:          cost.USD,
 		TTFBMs:           ttfbMs,
 		TotalMs:          elapsedMs(start, h.now()),
-		RetryCount:       failedHops(events),
+		RetryCount:       len(events),
 		RetryEvents:      events,
 		ErrorCode:        errCode,
 		CreatedAt:        start,

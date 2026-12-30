@@ -73,7 +73,7 @@ func setup(t *testing.T, upstreamURL string) (*Handler, string) {
 		t.Fatalf("key: %v", err)
 	}
 
-	h := &Handler{Store: st, Router: router.New(st), Sealer: sealer, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	h := &Handler{Store: st, Router: router.New(st), Sealer: sealer, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Sleep: func(time.Duration) {}}
 	return h, plainKey
 }
 

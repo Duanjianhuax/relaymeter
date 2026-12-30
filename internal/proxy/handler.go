@@ -37,19 +37,31 @@ type Handler struct {
 	Sealer Sealer
 	Quota  *quota.Limiter // RPM + daily budget; nil disables enforcement (tests)
 	Log    *slog.Logger
-	Now    func() time.Time // injectable for tests; defaults to time.Now
+	Now    func() time.Time      // injectable for tests; defaults to time.Now
+	Sleep  func(d time.Duration) // injectable backoff; defaults to time.Sleep
 }
 
-// Sealer unseals a stored provider key.
-type Sealer interface {
-	Open(blob []byte) ([]byte, error)
-}
-
+// now returns the current time via the injected clock or time.Now.
 func (h *Handler) now() time.Time {
 	if h.Now != nil {
 		return h.Now()
 	}
 	return time.Now()
+}
+
+// sleep blocks for d via the injected sleeper or time.Sleep, so tests can
+// record the backoff schedule without waiting.
+func (h *Handler) sleep(d time.Duration) {
+	if h.Sleep != nil {
+		h.Sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
+// Sealer unseals a stored provider key.
+type Sealer interface {
+	Open(blob []byte) ([]byte, error)
 }
 
 // Routes registers the data-plane endpoints on mux.
@@ -194,7 +206,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		Estimated:        cost.Estimated,
 		CostUSD:          cost.USD,
 		TotalMs:          elapsedMs(start, h.now()),
-		RetryCount:       failedHops(events),
+		RetryCount:       len(events),
 		RetryEvents:      events,
 		CreatedAt:        start,
 	})
@@ -248,98 +260,71 @@ func writeToolUnsupported(w http.ResponseWriter, cands []router.Candidate) {
 	})
 }
 
-// completeWithFailover tries candidates in order, moving to the next only on a
-// retryable error, up to maxFailoverAttempts total tries. It returns the last
-// attempted candidate and the recorded hop events (failures + the final
-// outcome) so the caller can meter and trace.
+// completeWithFailover runs the non-stream request through the retry/failover
+// loop and returns the successful result (or the last error). Retry events are
+// one per retry, so retry_count == len(events).
 func (h *Handler) completeWithFailover(r *http.Request, alias string, raw []byte, cands []router.Candidate) (*provider.CompleteResult, router.Candidate, []store.RetryEvent, error) {
-	events := make([]store.RetryEvent, 0, len(cands))
-	attempts := 0
-	var lastCand router.Candidate
-	var lastErr error
-
-	for i, cand := range cands {
-		if attempts >= maxFailoverAttempts {
-			break
+	var res *provider.CompleteResult
+	cand, events, err := h.runWithRetry(r.Context(), cands, func(ctx context.Context, c router.Candidate) error {
+		apiKey, e := h.Sealer.Open(c.Provider.APIKeyEnc)
+		if e != nil {
+			h.Log.Error("unseal provider key failed", "provider", c.Provider.ID, "err", e)
+			return e
 		}
-		attempts++
-		lastCand = cand
-		attemptStart := h.now()
-
-		apiKey, err := h.Sealer.Open(cand.Provider.APIKeyEnc)
-		if err != nil {
-			h.Log.Error("unseal provider key failed", "provider", cand.Provider.ID, "err", err)
-			lastErr = err
-			break
-		}
-		client := provider.NewClient(cand.Provider.Type, cand.Provider.BaseURL, string(apiKey))
-		res, err := client.Complete(r.Context(), provider.ChatRequest{
+		client := provider.NewClient(c.Provider.Type, c.Provider.BaseURL, string(apiKey))
+		out, e := client.Complete(ctx, provider.ChatRequest{
 			Model:       alias,
-			UpstreamMod: cand.Target.UpstreamModel,
+			UpstreamMod: c.Target.UpstreamModel,
 			Raw:         raw,
 		})
-		if err == nil {
-			if attempts > 1 {
-				events = append(events, store.RetryEvent{
-					Attempt: attempts, Provider: cand.Provider.ID,
-					ElapsedMs: elapsedMs(attemptStart, h.now()), Outcome: "succeed",
-				})
-			}
-			return res, cand, events, nil
+		if e == nil {
+			res = out
 		}
-		lastErr = err
-		events = append(events, store.RetryEvent{
-			Attempt: attempts, Provider: cand.Provider.ID,
-			Error: errKindName(err), ElapsedMs: elapsedMs(attemptStart, h.now()), Outcome: "failed",
-		})
-		h.Log.Warn("upstream attempt failed", "provider", cand.Provider.ID, "kind", errKindName(err))
-		if !retryable(err) || i == len(cands)-1 {
-			break
-		}
-	}
-	return nil, lastCand, events, lastErr
+		return e
+	})
+	return res, cand, events, err
 }
 
 // writeCompleteError records and writes the terminal failure of a non-stream
-// request that exhausted its candidates.
+// request that exhausted its retry budget. The status mapping follows the last
+// error: 429 → 429 (client should back off), 4xx → its code, 5xx → 502, timeout
+// → 504.
 func (h *Handler) writeCompleteError(w http.ResponseWriter, key store.APIKey, reqID, alias string, cand router.Candidate, events []store.RetryEvent, err error, start time.Time) {
+	status, code := statusForErr(err)
 	var ue *provider.UpstreamError
-	status, code := http.StatusBadGateway, "upstream_error"
-	if errors.As(err, &ue) {
-		switch ue.Kind {
-		case provider.ErrTimeout:
-			status, code = http.StatusGatewayTimeout, "upstream_timeout"
-		case provider.ErrUpstream4xx:
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(ue.Status)
-			_, _ = w.Write(nonEmptyJSON(ue.Body))
-			h.record(key, reqID, alias, store.RequestRow{
-				ProviderID: cand.Provider.ID, UpstreamModel: cand.Target.UpstreamModel,
-				HTTPStatus: ue.Status, Status: "failed", ErrorCode: "upstream_4xx",
-				RetryCount: failedHops(events), RetryEvents: events,
-				TotalMs: elapsedMs(start, h.now()), CreatedAt: start,
-			})
-			return
-		}
+	if errors.As(err, &ue) && ue.Kind == provider.ErrUpstream4xx {
+		// A client-side 4xx from the upstream is passed through verbatim.
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(ue.Status)
+		_, _ = w.Write(nonEmptyJSON(ue.Body))
 	}
 	h.record(key, reqID, alias, store.RequestRow{
 		ProviderID: cand.Provider.ID, UpstreamModel: cand.Target.UpstreamModel,
 		HTTPStatus: status, Status: "failed", ErrorCode: code,
-		RetryCount: failedHops(events), RetryEvents: events,
+		RetryCount: len(events), RetryEvents: events,
 		TotalMs: elapsedMs(start, h.now()), CreatedAt: start,
 	})
-	writeErr(w, status, code, "upstream request failed")
+	if !(errors.As(err, &ue) && ue.Kind == provider.ErrUpstream4xx) {
+		writeErr(w, status, code, "upstream request failed")
+	}
 }
 
-// failedHops counts failed attempt events (retry_count semantics).
-func failedHops(events []store.RetryEvent) int {
-	n := 0
-	for _, e := range events {
-		if e.Outcome == "failed" {
-			n++
+// statusForErr maps a terminal upstream error to the client HTTP status + code.
+// A 429 stays 429 so the client backs off rather than thinking the gateway is
+// down; an upstream 4xx keeps its own status; 5xx/timeout map to 502/504.
+func statusForErr(err error) (int, string) {
+	var ue *provider.UpstreamError
+	if errors.As(err, &ue) {
+		switch ue.Kind {
+		case provider.ErrTimeout:
+			return http.StatusGatewayTimeout, "upstream_timeout"
+		case provider.ErrRateLimited:
+			return http.StatusTooManyRequests, "rate_limited"
+		case provider.ErrUpstream4xx:
+			return ue.Status, "upstream_4xx"
 		}
 	}
-	return n
+	return http.StatusBadGateway, "upstream_error"
 }
 
 // auth extracts and validates the bearer key. On failure it writes a 401 and
@@ -385,39 +370,11 @@ func (h *Handler) recordErr(key store.APIKey, reqID, alias string, cand router.C
 		Status:        "failed",
 		Stream:        true,
 		ErrorCode:     code,
-		RetryCount:    failedHops(events),
+		RetryCount:    len(events),
 		RetryEvents:   events,
 		TotalMs:       elapsedMs(start, h.now()),
 		CreatedAt:     start,
 	})
-}
-
-// httpStatusFor maps an adapter error to the gateway's HTTP status.
-func httpStatusFor(err error) int {
-	var ue *provider.UpstreamError
-	if errors.As(err, &ue) {
-		switch ue.Kind {
-		case provider.ErrTimeout:
-			return http.StatusGatewayTimeout
-		case provider.ErrUpstream4xx:
-			return ue.Status
-		}
-	}
-	return http.StatusBadGateway
-}
-
-// errCodeFor maps an adapter error to a gateway error code.
-func errCodeFor(err error) string {
-	var ue *provider.UpstreamError
-	if errors.As(err, &ue) {
-		switch ue.Kind {
-		case provider.ErrTimeout:
-			return "upstream_timeout"
-		case provider.ErrUpstream4xx:
-			return "upstream_4xx"
-		}
-	}
-	return "upstream_error"
 }
 
 // writeUpstreamError writes an error response for a failure that occurred
