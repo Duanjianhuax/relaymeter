@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -159,19 +160,87 @@ func TestStreamUsageMissingIsEstimated(t *testing.T) {
 	}
 }
 
-// TestStreamClientDisconnect verifies that when the client cancels mid-stream,
-// the request is recorded as incomplete and still carries consumed cost. Uses a
-// real gateway HTTP server (not ResponseRecorder) so canceling the client
-// context cancels the request context the same way a real disconnect would.
+// TestStreamFramesArriveOverTime proves the stream is forwarded incrementally,
+// not buffered and flushed at once. A fake upstream emits 20 frames ~100ms
+// apart; the client must observe a first↔last arrival gap > 1.0s and at least
+// 4 distinct arrival instants. (A short answer that streams out in 0.3s does
+// not prove streaming — that's why we force the spacing here.)
+func TestStreamFramesArriveOverTime(t *testing.T) {
+	const n = 20
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		for i := 0; i < n; i++ {
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"))
+			fl.Flush()
+			time.Sleep(100 * time.Millisecond)
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		fl.Flush()
+	}))
+	defer srv.Close()
+	h, key := setup(t, srv.URL)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"chat-fast","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	rec := httptest.NewRecorder()
+
+	// A flushing ResponseRecorder stub that timestamps each Flush.
+	trw := &timeRecorder{ResponseRecorder: rec}
+	mux := http.NewServeMux()
+	h.Routes(mux)
+	mux.ServeHTTP(trw, req)
+
+	trw.mu.Lock()
+	times := append([]time.Time(nil), trw.flushTimes...)
+	trw.mu.Unlock()
+
+	if len(times) < 4 {
+		t.Fatalf("only %d flushes", len(times))
+	}
+	distinct := map[int64]struct{}{}
+	for _, ts := range times {
+		distinct[ts.UnixNano()/int64(time.Millisecond)] = struct{}{}
+	}
+	if len(distinct) < 4 {
+		t.Fatalf("want ≥4 distinct arrival instants, got %d", len(distinct))
+	}
+	gap := times[len(times)-1].Sub(times[0])
+	if gap <= time.Second {
+		t.Fatalf("first↔last gap %v ≤ 1.0s (streaming not proven)", gap)
+	}
+}
+
+// timeRecorder times Flush calls so a test can observe frame spacing.
+type timeRecorder struct {
+	*httptest.ResponseRecorder
+	mu         sync.Mutex
+	flushTimes []time.Time
+}
+
+func (t *timeRecorder) Flush() {
+	t.mu.Lock()
+	t.flushTimes = append(t.flushTimes, time.Now())
+	t.mu.Unlock()
+	t.ResponseRecorder.Flush()
+}
+
+// TestStreamClientDisconnect verifies cancel propagation with BOTH halves of
+// the evidence: (a) the request row records incomplete/client_disconnected, and
+// (b) the upstream's own context is canceled within 1s of the client leaving —
+// not merely because the test server was closed.
 func TestStreamClientDisconnect(t *testing.T) {
-	// Upstream streams one frame, then blocks until its context is canceled.
+	upstreamCanceled := make(chan time.Time, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		fl := w.(http.Flusher)
 		_, _ = w.Write([]byte(frame1))
 		fl.Flush()
-		<-r.Context().Done() // proxy cancels this when the client goes away
+		<-r.Context().Done() // fires only when the proxy cancels the upstream
+		upstreamCanceled <- time.Now()
 	}))
 	defer srv.Close()
 	h, key := setup(t, srv.URL)
@@ -191,13 +260,23 @@ func TestStreamClientDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
-	// Read the first frame so the proxy has emitted something, then cancel.
 	buf := make([]byte, 64)
-	_, _ = resp.Body.Read(buf)
+	_, _ = resp.Body.Read(buf) // ensure the proxy has begun streaming
+	cancelTime := time.Now()
 	cancel()
 	_ = resp.Body.Close()
 
-	// The record is written after the handler returns; poll briefly.
+	// (b) upstream seen canceled within 1s of the client cancel.
+	select {
+	case upTime := <-upstreamCanceled:
+		if d := upTime.Sub(cancelTime); d > time.Second {
+			t.Fatalf("upstream canceled %v after client leave (> 1s)", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream context never canceled after client disconnect")
+	}
+
+	// (a) the row records the incomplete status and consumed cost.
 	var row store.RequestRow
 	waitFor(t, func() bool {
 		rows, _ := h.Store.ListRequests(context.Background(), 10)
@@ -213,11 +292,14 @@ func TestStreamClientDisconnect(t *testing.T) {
 	if row.ErrorCode != "client_disconnected" {
 		t.Fatalf("error_code=%q", row.ErrorCode)
 	}
+	if row.CostUSD <= 0 {
+		t.Fatalf("consumed cost should be recorded (>0), got %v", row.CostUSD)
+	}
 }
 
-// TestStreamUpstreamMidStreamError verifies that an upstream abruptly closing
-// its body after some frames yields status=failed and an in-stream error frame
-// for the client.
+// TestStreamUpstreamMidStreamError verifies that an upstream breaking after 2
+// frames yields an in-stream error frame, status=failed, and recorded consumed
+// tokens.
 func TestStreamUpstreamMidStreamError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hj, ok := w.(http.Hijacker)
@@ -230,10 +312,12 @@ func TestStreamUpstreamMidStreamError(t *testing.T) {
 			t.Errorf("hijack: %v", err)
 			return
 		}
-		// Hand-write a chunked SSE response, then close abruptly (no terminal
-		// chunk / no [DONE]) → the client sees an unexpected-EOF read error.
+		// Two frames, then an abrupt close (no terminal chunk / no [DONE]) →
+		// the client sees an unexpected-EOF read error mid-stream.
 		_, _ = bw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
-		_, _ = bw.WriteString("34\r\n" + frame1 + "\r\n") // 0x34 = 52 bytes ≈ frame1
+		_, _ = bw.WriteString("34\r\n" + frame1 + "\r\n")
+		_ = bw.Flush()
+		_, _ = bw.WriteString("34\r\n" + frame2 + "\r\n")
 		_ = bw.Flush()
 		_ = conn.Close()
 	}))
@@ -250,6 +334,9 @@ func TestStreamUpstreamMidStreamError(t *testing.T) {
 	}
 	if row.ErrorCode == "" {
 		t.Fatal("expected error_code set")
+	}
+	if row.PromptTokens == 0 && row.CompletionTokens == 0 {
+		t.Fatalf("consumed tokens should be recorded even on failure: %+v", row)
 	}
 }
 
