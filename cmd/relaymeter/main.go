@@ -16,6 +16,7 @@ import (
 	"github.com/Duanjianhuax/relaymeter/internal/config"
 	"github.com/Duanjianhuax/relaymeter/internal/cryptoutil"
 	"github.com/Duanjianhuax/relaymeter/internal/proxy"
+	"github.com/Duanjianhuax/relaymeter/internal/quota"
 	"github.com/Duanjianhuax/relaymeter/internal/router"
 	"github.com/Duanjianhuax/relaymeter/internal/store"
 	"github.com/Duanjianhuax/relaymeter/internal/store/bootstrap"
@@ -90,7 +91,8 @@ func run() error {
 	}
 
 	rt := router.New(st)
-	h := &proxy.Handler{Store: st, Router: rt, Sealer: sealer, Log: log}
+	limiter := quota.New(st, nil)
+	h := &proxy.Handler{Store: st, Router: rt, Sealer: sealer, Quota: limiter, Log: log}
 
 	mux := http.NewServeMux()
 	h.Routes(mux)

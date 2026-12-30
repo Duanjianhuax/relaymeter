@@ -18,6 +18,7 @@ import (
 
 	"github.com/Duanjianhuax/relaymeter/internal/metering"
 	"github.com/Duanjianhuax/relaymeter/internal/provider"
+	"github.com/Duanjianhuax/relaymeter/internal/quota"
 	"github.com/Duanjianhuax/relaymeter/internal/router"
 	"github.com/Duanjianhuax/relaymeter/internal/store"
 )
@@ -33,6 +34,7 @@ type Handler struct {
 	Store  *store.Store
 	Router *router.Router
 	Sealer Sealer
+	Quota  *quota.Limiter // RPM + daily budget; nil disables enforcement (tests)
 	Log    *slog.Logger
 	Now    func() time.Time // injectable for tests; defaults to time.Now
 }
@@ -95,6 +97,22 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	key, ok := h.auth(w, r)
 	if !ok {
 		return
+	}
+
+	// Quota gate: RPM + daily budget per key. Reject before touching upstream.
+	if h.Quota != nil {
+		if err := h.Quota.Allow(r.Context(), key); err != nil {
+			code := "rate_limited"
+			if qe, ok := err.(*quota.Error); ok && qe.Code == quota.CodeQuotaExceeded {
+				code = "quota_exceeded"
+			}
+			h.record(key, reqID, "", store.RequestRow{
+				HTTPStatus: http.StatusTooManyRequests, Status: "error", ErrorCode: code,
+				CreatedAt: start, TotalMs: elapsedMs(start, h.now()),
+			})
+			writeErr(w, http.StatusTooManyRequests, code, "quota exceeded")
+			return
+		}
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
@@ -293,6 +311,10 @@ func (h *Handler) record(key store.APIKey, reqID, alias string, row store.Reques
 	row.Alias = alias
 	if err := h.Store.InsertRequest(context.Background(), row); err != nil {
 		h.Log.Error("insert request failed", "req", reqID, "err", err)
+	}
+	// Charge metered cost against the daily budget (ok/failed/incomplete alike).
+	if h.Quota != nil && row.CostUSD > 0 {
+		h.Quota.Charge(key.ID, row.CostUSD)
 	}
 }
 

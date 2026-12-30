@@ -44,6 +44,11 @@ English | [简体中文](README.zh-CN.md)
   are computed per request from the alias price table (USD per 1M tokens). If the
   upstream omits `usage`, tokens are estimated from character count and the row is
   flagged `estimated = true`.
+- **Per-key quota.** Each API key has an `rpm_limit` (60s in-memory sliding
+  window) and a `daily_budget_usd` (seeded from the `requests` table per natural
+  day, then accrued in memory). Over either limit → `429` with `rate_limited` or
+  `quota_exceeded`. Budget counts `ok`, `failed`, and `incomplete` requests' real
+  consumed cost.
 - **SQLite persistence** (WAL mode, pure Go driver, no CGO): `providers`, `models`,
   `model_targets`, `api_keys`, `requests`, `traces`, `idempotency`.
 - **Health check.** `GET /healthz` → `{"ok":true}`.
@@ -54,7 +59,7 @@ English | [简体中文](README.zh-CN.md)
 |---|---|
 | Streaming (`stream: true`) | ✅ implemented (M2a) |
 | Multiple upstreams, weights, failover | ✅ implemented (M2b part 1) |
-| Quota / RPM enforcement | Milestone 2b |
+| Quota / RPM enforcement | ✅ implemented (M2b part 2) |
 | Anthropic, DashScope adapters | Milestone 2b |
 | Retry with backoff | Milestone 3 |
 | Trace replay, Prometheus metrics | Milestone 3 |

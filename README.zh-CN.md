@@ -32,6 +32,9 @@
 - **计量。** 每个请求算出 `prompt_tokens`、`completion_tokens`、`cost_usd`（6 位小数），
   价格取自别名的每百万 token 单价。上游未返回 `usage` 时按字符数估算，
   并在该行标记 `estimated = true`。
+- **按 Key 配额。** 每个 API Key 有 `rpm_limit`（内存 60s 滑动窗口）与 `daily_budget_usd`
+  （按自然日从 `requests` 表种子累计，之后内存累加）。超任一限制 → `429`，
+  `rate_limited` 或 `quota_exceeded`。预算计入 `ok`/`failed`/`incomplete` 三类请求的真实已消耗成本。
 - **SQLite 持久化**（WAL、纯 Go 驱动、无 CGO）：`providers`、`models`、`model_targets`、
   `api_keys`、`requests`、`traces`、`idempotency` 七张表。
 - **健康检查。** `GET /healthz` → `{"ok":true}`。
@@ -42,7 +45,7 @@
 |---|---|
 | 流式（`stream: true`） | ✅ 已实现（M2a） |
 | 多上游、权重、故障转移 | ✅ 已实现（M2b 第 1 部分） |
-| 配额 / RPM 限流 | M2b |
+| 配额 / RPM 限流 | ✅ 已实现（M2b 第 2 部分） |
 | Anthropic、DashScope 适配器 | M2b |
 | 带退避的重试 | M3 |
 | Trace 回放、Prometheus 指标 | M3 |
