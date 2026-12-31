@@ -4,6 +4,7 @@
 *.db-shm
 *.db-wal
 /relaymeter
+/dist/
 web/node_modules/
 web/dist/
 coverage.out
