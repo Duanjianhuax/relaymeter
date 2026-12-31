@@ -251,7 +251,9 @@ must send the `X-Admin-Token` header or every scrape gets `401`:
 scrape_configs:
   - job_name: relaymeter
     static_configs: [{ targets: ['127.0.0.1:9090'] }]
-    authorization: { type: Bearer, credentials: '<token>' }  # or headers: { X-Admin-Token: '<token>' }
+    http_headers:
+      X-Admin-Token:
+        values: ['<token>']
 ```
 
 ## Layout

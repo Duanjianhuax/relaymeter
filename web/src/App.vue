@@ -151,6 +151,7 @@ onMounted(() => {
 
     <template v-else>
       <MetricCards :cards="cards" />
+      <div class="scope">指标自本次进程启动起的内存计数；下方列表为落库历史，两者口径不同，对不上属正常。</div>
 
       <div class="toolbar">
         <select v-model="statusFilter" @change="onFilterChange">

@@ -206,7 +206,9 @@ make build   # 通过 //go:embed 把 dist/ 打进 ./relaymeter
 scrape_configs:
   - job_name: relaymeter
     static_configs: [{ targets: ['127.0.0.1:9090'] }]
-    authorization: { type: Bearer, credentials: '<token>' }  # 或 headers: { X-Admin-Token: '<token>' }
+    http_headers:
+      X-Admin-Token:
+        values: ['<token>']
 ```
 
 ## 目录结构
