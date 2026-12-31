@@ -330,3 +330,46 @@ func TestIdemDoesNotConsumeRPM(t *testing.T) {
 		t.Fatalf("new-ID status=%d, want 429 (slot consumed by first)", rec.Code)
 	}
 }
+
+// TestIdemReplayDoesNotTripBreaker guards against a future refactor that moves
+// the failure/breaker accounting onto the replay path. A constant-500 upstream:
+// the first execution fails 3 times (streak 3, 502). Replaying the same ID five
+// more times must return the SAME stored 502 every time and must NOT report
+// faults — if a replay counted, the streak would cross 5 within three replays
+// and users would see their retries mysteriously turn into 503 circuit_open.
+func TestIdemReplayDoesNotTripBreaker(t *testing.T) {
+	clk := newFakeClock()
+	var hits int64
+	h, key := setupBreaker(t, clk,
+		[]store.ModelTarget{{Alias: "chat-fast", ProviderID: "p", UpstreamModel: "m", Weight: 1, Enabled: true}},
+		map[string]http.Handler{"p": statusUpstream(500, &hits)})
+
+	body := `{"model":"chat-fast","messages":[]}`
+	first := doChatID(h, key, "breaker-replay-1", body)
+	if first.Code != http.StatusBadGateway {
+		t.Fatalf("first status=%d, want 502", first.Code)
+	}
+	if got := atomic.LoadInt64(&hits); got != 3 {
+		t.Fatalf("first execution should hit upstream 3x (retry budget), got %d", got)
+	}
+	hitsAfterFirst := atomic.LoadInt64(&hits)
+
+	for i := 0; i < 5; i++ {
+		rec := doChatID(h, key, "breaker-replay-1", body)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("replay %d status=%d, want stored 502", i, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "circuit_open") {
+			t.Fatalf("replay %d must not report circuit_open: %s", i, rec.Body.String())
+		}
+		if rec.Header().Get("X-Idempotent-Replay") != "true" {
+			t.Fatalf("replay %d missing X-Idempotent-Replay", i)
+		}
+	}
+	if h.Breakers.Open("p") {
+		t.Fatal("replays must not trip the breaker")
+	}
+	if got := atomic.LoadInt64(&hits); got != hitsAfterFirst {
+		t.Fatalf("replays must not hit upstream: hits %d->%d", hitsAfterFirst, got)
+	}
+}
