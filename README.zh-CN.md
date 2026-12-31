@@ -95,28 +95,39 @@
 | Trace 回放、Prometheus 指标 | ✅ 已实现（M3 第 4 部分） |
 | Web 控制台（Vue 3） | ✅ 已实现（M4） |
 | Admin API（只读 traces/requests/metrics） | ✅ 已实现（M3 第 4 部分）—— provider/密钥仍用 YAML 种子文件写入 |
+| CI、lint 门禁、带版本号的产物 | ✅ 已实现（M5） |
+| lint 存量清理（89 条既有问题） | ⬜ 未开始（M6）—— 台账见 [`docs/lint.md`](docs/lint.md) |
 
 ## 快速开始
 
+三条命令起服务（Go 1.27+，无 CGO）：
+
 ```bash
-make build                                  # 产出 ./relaymeter
-cp .env.example .env                        # 填 RELAYMETER_ENC_KEY
-cp bootstrap.example.yaml bootstrap.yaml    # 种子：1 个 provider、1 个别名、1 个 key
-./relaymeter --help                         # 打印全部支持的环境变量
-./relaymeter
+# 1. 填两个必填密钥：RELAYMETER_ENC_KEY，以及 RELAYMETER_ADMIN_TOKEN
+#    （不设后者则 admin 端口和 /ui/ 都不启动）。
+cp .env.example .env
+
+# 2. 构建二进制（同时把前端打进二进制）。
+make web && make build
+
+# 3. 载入 env 并启动。数据面 :8080，admin + /ui/ :9090。
+set -a; . ./.env; set +a; ./relaymeter
 ```
 
+还需要种子：`cp bootstrap.example.yaml bootstrap.yaml`（并设
+`RELAYMETER_BOOTSTRAP=./bootstrap.yaml`），首次启动时创建 1 个 provider、1 个别名、1 个客户端 key。
 `RELAYMETER_ENC_KEY` 支持原始 32 字节字符串、hex、base64 三种写法。
+`./relaymeter --help` 打印全部 flag/env，`./relaymeter -version` 打印构建版本。
 
-| 环境变量 | 含义 |
-|---|---|
-| `RELAYMETER_ENC_KEY` | **必填** —— 用于加密上游 provider key 的 AES 密钥 |
-| `RELAYMETER_LISTEN_ADDR` | 监听地址，默认 `:8080` |
-| `RELAYMETER_DB_PATH` | SQLite 文件路径，默认 `./relaymeter.db` |
-| `RELAYMETER_BOOTSTRAP` | YAML 种子文件路径 |
-| `RELAYMETER_LOG_LEVEL` | `debug` / `info` / `warn` / `error` |
-| `RELAYMETER_ADMIN_ADDR` | Admin API + `/metrics` 监听地址，默认 `127.0.0.1:9090` |
-| `RELAYMETER_ADMIN_TOKEN` | **启用 admin API 的必备项** —— 未设置则 admin 端口根本不启动（fail-closed） |
+| 环境变量 | 默认值 | 不设会怎样 |
+|---|---|---|
+| `RELAYMETER_ENC_KEY` | — | **致命**：进程拒绝启动（加密上游 key 的 AES 密钥为必填） |
+| `RELAYMETER_ADMIN_TOKEN` | — | admin API 与 `/ui/` **都不启动**（fail-closed，打一条 `WARN`）。数据面照常服务。 |
+| `RELAYMETER_LISTEN_ADDR` | `:8080` | 数据面用默认地址 |
+| `RELAYMETER_ADMIN_ADDR` | `127.0.0.1:9090` | admin/metrics 绑 loopback:9090 |
+| `RELAYMETER_DB_PATH` | `./relaymeter.db` | 在 CWD 旁新建 SQLite 文件 |
+| `RELAYMETER_BOOTSTRAP` | （无） | 不种子；DB 从空开始（无 provider/key → 客户端调用 401/404） |
+| `RELAYMETER_LOG_LEVEL` | `info` | 保持 `info` |
 
 ### 发一个请求
 
@@ -199,6 +210,15 @@ make build   # 通过 //go:embed 把 dist/ 打进 ./relaymeter
 （存 `sessionStorage`，以 `X-Admin-Token` 发出）。未填前页面显示「未授权」、不发任何
 `/admin/*` 请求。控制台只读既有的 admin 端点，不新增 API 面。
 
+截图（均在 admin 端口，已注入 token）：请求列表 + 指标卡与口径说明（卡片自进程启动起计数，
+下方表格是落库历史）、带事件时间线的 trace 抽屉、以及按错误状态过滤的视图：
+
+![请求列表](docs/screenshots/01-list.png)
+
+![trace 抽屉](docs/screenshots/02-drawer.png)
+
+![错误过滤](docs/screenshots/03-filter-error.png)
+
 **Prometheus 抓取**：`/metrics` 同样要 token，抓取配置必须带上 `X-Admin-Token` 头，
 否则每次 scrape 都是 `401`：
 
@@ -226,6 +246,26 @@ internal/trace/        每请求 trace 时间线（events）+ preview/sha256
 internal/metrics/      手写 Prometheus 暴露（5 个系列，无第三方依赖）
 internal/admin/        admin API + /metrics（独立端口，token fail-closed）
 ```
+
+**请求路径。** `cmd/relaymeter` 装配各服务。`/v1/chat/completions` 进入 `proxy`，先鉴权客户端 key、
+查配额，再让 `router` 把别名解析成带权重的 provider。`proxy` 负责重试 / 转移 / 熔断 / 幂等逻辑，
+调用某个 `provider` 适配器（OpenAI / Anthropic / DashScope）访问上游。每次尝试都写 `trace` 事件、
+更新 `metrics`，请求结束后经 `store`（SQLite）落库，`metering` 负责算 token 与成本。只读的
+`admin` 服务重读 `store` + `metrics` 并提供 `/ui/`。
+
+## 已知边界
+
+- **Tool / function calling** 仅对 `openai` 型上游透传。Anthropic 与 DashScope 适配器**不**翻译
+  tool 调用——带 `tools` 的请求打到这两类 provider 会返回 `400 unsupported_parameter`。这是
+  M2b 有意划定的范围边界，不是 bug。
+- 日预算配额是**进程内**的（多实例部署各算各的），且是**软限制**（在途请求可能超支约一笔请求的成本）。
+- 流式请求不参与幂等重放（SSE 无法重放）；超过 64KB 的响应会正常返回但不存盘、不重放。
+
+## 质量门禁
+
+CI 跑 `gofmt`、`go vet`、`go test`、lint 门禁与前端构建。lint 只对**新增**代码把关：M4 基线时
+既存的问题记在 [`docs/lint.md`](docs/lint.md)，用
+`golangci-lint run --new-from-rev=<基线> ./...` 排除，因此存量不会悄悄增长。存量清理由 M6 完成。
 
 ## 技术栈
 

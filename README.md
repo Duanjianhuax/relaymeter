@@ -131,28 +131,40 @@ English | [简体中文](README.zh-CN.md)
 | Trace replay, Prometheus metrics | ✅ implemented (M3 part 4) |
 | Web console (Vue 3) | ✅ implemented (M4) |
 | Admin API (read-only traces/requests/metrics) | ✅ implemented (M3 part 4) — providers/keys still seeded from YAML |
+| CI, lint gate, signed versioned releases | ✅ implemented (M5) |
+| Lint debt cleanup (89 pre-existing issues) | ⬜ not started (M6) — tracked in [`docs/lint.md`](docs/lint.md) |
 
 ## Quick start
 
+Three commands bring up the gateway (Go 1.27+, no CGO):
+
 ```bash
-make build                                  # produces ./relaymeter
-cp .env.example .env                        # set RELAYMETER_ENC_KEY
-cp bootstrap.example.yaml bootstrap.yaml    # seed one provider, one alias, one key
-./relaymeter --help                         # prints every supported env var
-./relaymeter
+# 1. Fill in two required secrets. Set RELAYMETER_ENC_KEY, and set
+#    RELAYMETER_ADMIN_TOKEN (without it the admin port + /ui/ never start).
+cp .env.example .env
+
+# 2. Build the binary (and the embedded ops console).
+make web && make build
+
+# 3. Source the env and run. Data plane on :8080, admin + /ui/ on :9090.
+set -a; . ./.env; set +a; ./relaymeter
 ```
 
-`RELAYMETER_ENC_KEY` accepts a raw 32-byte string, hex, or base64.
+You also need a seed: `cp bootstrap.example.yaml bootstrap.yaml` (and set
+`RELAYMETER_BOOTSTRAP=./bootstrap.yaml`) to create one provider, one alias and one
+client key on first start. `RELAYMETER_ENC_KEY` accepts a raw 32-byte string, hex,
+or base64. Run `./relaymeter --help` for the full flag/env summary, and
+`./relaymeter -version` for the build version.
 
-| Environment variable | Meaning |
-|---|---|
-| `RELAYMETER_ENC_KEY` | **required** — AES key used to seal upstream provider keys |
-| `RELAYMETER_LISTEN_ADDR` | listen address, default `:8080` |
-| `RELAYMETER_DB_PATH` | SQLite file path, default `./relaymeter.db` |
-| `RELAYMETER_BOOTSTRAP` | path to the YAML seed file |
-| `RELAYMETER_LOG_LEVEL` | `debug` / `info` / `warn` / `error` |
-| `RELAYMETER_ADMIN_ADDR` | admin API + `/metrics` listen address, default `127.0.0.1:9090` |
-| `RELAYMETER_ADMIN_TOKEN` | **required to enable the admin API** — without it the admin listener never starts (fail-closed) |
+| Environment variable | Default | If unset |
+|---|---|---|
+| `RELAYMETER_ENC_KEY` | — | **Fatal**: the process refuses to start (AES key for provider-key sealing is mandatory) |
+| `RELAYMETER_ADMIN_TOKEN` | — | Admin API **and `/ui/` do not start** (fail-closed; a `WARN` is logged). Data plane still serves. |
+| `RELAYMETER_LISTEN_ADDR` | `:8080` | Data plane binds the default address |
+| `RELAYMETER_ADMIN_ADDR` | `127.0.0.1:9090` | Admin/metrics bind loopback:9090 |
+| `RELAYMETER_DB_PATH` | `./relaymeter.db` | SQLite file created next to the CWD |
+| `RELAYMETER_BOOTSTRAP` | (none) | No seeding; the DB starts empty (no providers/keys → client calls 401/404) |
+| `RELAYMETER_LOG_LEVEL` | `info` | Stays at `info` |
 
 ### Send a request
 
@@ -244,6 +256,17 @@ token box (kept in `sessionStorage`, sent as `X-Admin-Token`). Until you do, the
 page shows `未授权` and sends no `/admin/*` requests. The console reads only the
 existing admin endpoints — no extra API surface.
 
+Screenshots (all on the admin port, seeded with a token): a request list with
+metric cards and the scope note (the cards count from process start; the table
+below is DB history), the trace drawer with its event timeline, and the filtered
+error view:
+
+![request list](docs/screenshots/01-list.png)
+
+![trace drawer](docs/screenshots/02-drawer.png)
+
+![filtered errors](docs/screenshots/03-filter-error.png)
+
 **Prometheus scraping:** `/metrics` requires the token too, so a scrape config
 must send the `X-Admin-Token` header or every scrape gets `401`:
 
@@ -271,6 +294,35 @@ internal/trace/        per-request event timeline + preview/sha256
 internal/metrics/      hand-written Prometheus exposition (5 series, no third-party dep)
 internal/admin/        admin API + /metrics (separate port, token fail-closed)
 ```
+
+**Request path.** `cmd/relaymeter` wires the servers. A `/v1/chat/completions`
+call enters `proxy`, which authenticates the client key and checks quota, then
+asks `router` to resolve the alias into weighted providers. `proxy` runs the retry /
+failover / circuit-breaker / idempotency logic and calls a `provider` adapter
+(OpenAI / Anthropic / DashScope) that talks to the upstream. Each attempt emits
+`trace` events and bumps `metrics`, and the finished request is persisted through
+`store` (SQLite), with `metering` computing tokens and cost. The read-only `admin`
+server re-reads `store` + `metrics` and serves `/ui/`.
+
+## Known limitations
+
+- **Tool / function calling** is passed through only for `openai`-type upstreams.
+  The Anthropic and DashScope adapters do **not** translate tool calls — a request
+  carrying `tools` to those providers returns `400 unsupported_parameter`. This is
+  a deliberate M2b scope boundary, not a bug.
+- The daily-budget quota is **per process** (multi-instance deployments each track
+  their own spend), and it is a **soft** limit (in-flight requests can overshoot by
+  about one request's cost).
+- Streaming requests do not participate in idempotent replay (SSE cannot be
+  replayed), and responses over 64 KB are served but not stored for replay.
+
+## Quality gate
+
+CI runs `gofmt`, `go vet`, `go test`, a lint gate, and a web build. Linting is a
+gate on **new** code only: pre-existing issues at the M4 baseline are recorded in
+[`docs/lint.md`](docs/lint.md) and excluded via
+`golangci-lint run --new-from-rev=<baseline> ./...`, so they never silently grow.
+Cleanup of the recorded backlog is scheduled for M6.
 
 ## Stack
 
