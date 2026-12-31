@@ -18,10 +18,12 @@ import (
 	"time"
 
 	"github.com/Duanjianhuax/relaymeter/internal/metering"
+	"github.com/Duanjianhuax/relaymeter/internal/metrics"
 	"github.com/Duanjianhuax/relaymeter/internal/provider"
 	"github.com/Duanjianhuax/relaymeter/internal/quota"
 	"github.com/Duanjianhuax/relaymeter/internal/router"
 	"github.com/Duanjianhuax/relaymeter/internal/store"
+	"github.com/Duanjianhuax/relaymeter/internal/trace"
 )
 
 // maxBody caps the client request body (LLM prompts are sizable but bounded).
@@ -43,8 +45,9 @@ type Handler struct {
 	Store    *store.Store
 	Router   *router.Router
 	Sealer   Sealer
-	Quota    *quota.Limiter // RPM + daily budget; nil disables enforcement (tests)
-	Breakers *Breakers      // per-provider circuit breakers; nil disables (tests)
+	Quota    *quota.Limiter    // RPM + daily budget; nil disables enforcement (tests)
+	Breakers *Breakers         // per-provider circuit breakers; nil disables (tests)
+	Metrics  *metrics.Registry // T5 metrics; nil disables recording (tests)
 	Log      *slog.Logger
 	Now      func() time.Time      // injectable for tests; defaults to time.Now
 	Sleep    func(d time.Duration) // injectable backoff; defaults to time.Sleep
@@ -121,6 +124,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	tb := trace.New(start, h.now)
 
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
 	if err != nil {
@@ -141,10 +145,11 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	// key's RPM budget.
 	cands, err := h.Router.Resolve(r.Context(), body.Model)
 	if errors.Is(err, router.ErrUnknownModel) {
-		h.record(key, reqID, body.Model, store.RequestRow{
+		tb.Append("error", "", "unknown_model 404")
+		h.emit(key, reqID, body.Model, store.RequestRow{
 			HTTPStatus: http.StatusNotFound, Status: "error", ErrorCode: "unknown_model",
 			Stream: body.Stream, CreatedAt: start, TotalMs: elapsedMs(start, h.now()),
-		})
+		}, tb, raw, nil)
 		writeErr(w, http.StatusNotFound, "unknown_model", "model alias not found")
 		return
 	}
@@ -166,10 +171,11 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if len(supported) == 0 {
-			h.record(key, reqID, body.Model, store.RequestRow{
+			tb.Append("error", "", "unsupported_parameter 400")
+			h.emit(key, reqID, body.Model, store.RequestRow{
 				HTTPStatus: http.StatusBadRequest, Status: "error", ErrorCode: "unsupported_parameter",
 				Stream: body.Stream, CreatedAt: start, TotalMs: elapsedMs(start, h.now()),
-			})
+			}, tb, raw, nil)
 			writeToolUnsupported(w, cands)
 			return
 		}
@@ -191,10 +197,11 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if len(live) == 0 {
-			h.record(key, reqID, body.Model, store.RequestRow{
+			tb.Append("circuit_open", "", "all candidates open")
+			h.emit(key, reqID, body.Model, store.RequestRow{
 				HTTPStatus: http.StatusServiceUnavailable, Status: "error", ErrorCode: "circuit_open",
 				Stream: body.Stream, CreatedAt: start, TotalMs: elapsedMs(start, h.now()),
-			})
+			}, tb, raw, nil)
 			writeCircuitOpen(w, open)
 			return
 		}
@@ -222,6 +229,11 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			writeIdemError(w, http.StatusConflict, "request_in_progress", "a request with this X-Request-Id is still in progress")
 			return
 		case store.IdemReplay:
+			// A replay is not a real request: no trace row, no requests_total.
+			// It only bumps the replay counter.
+			if h.Metrics != nil {
+				h.Metrics.IncReplay()
+			}
 			w.Header().Set("Content-Type", orJSON(claim.ContentType))
 			w.Header().Set("X-Idempotent-Replay", "true")
 			w.WriteHeader(claim.HTTPStatus)
@@ -253,11 +265,11 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if body.Stream {
-		h.handleStream(w, r, key, reqID, body.Model, raw, cands, start)
+		h.handleStream(w, r, key, reqID, body.Model, raw, cands, start, tb)
 		return
 	}
 
-	res, cand, events, err := h.completeWithFailover(r, body.Model, raw, cands)
+	res, cand, events, err := h.completeWithFailover(r, body.Model, raw, cands, tb)
 	if err != nil {
 		// A failure is a deterministic result too: store it so the same
 		// X-Request-Id replays the same status/body instead of re-hitting upstream.
@@ -266,12 +278,17 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			errBody, status := errorResponseFor(err)
 			h.finishIdem(reqID, idemKey, errBody, status, "application/json", &idemDone)
 		}
-		h.writeCompleteError(w, key, reqID, body.Model, cand, events, err, start)
+		h.writeCompleteError(w, key, reqID, body.Model, cand, events, err, start, tb, raw)
 		return
 	}
 
 	cost := metering.Compute(raw, res.Body, res.Usage, metering.FromModel(cand.Model))
-	h.record(key, reqID, body.Model, store.RequestRow{
+	tokensDetail := fmt.Sprintf("ok tokens=%d", cost.PromptTokens+cost.CompletionTokens)
+	if cost.Estimated {
+		tokensDetail += " estimated"
+	}
+	tb.Append("done", cand.Provider.ID, tokensDetail)
+	h.emit(key, reqID, body.Model, store.RequestRow{
 		ProviderID:       cand.Provider.ID,
 		UpstreamModel:    cand.Target.UpstreamModel,
 		HTTPStatus:       http.StatusOK,
@@ -285,7 +302,14 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		RetryCount:       len(events),
 		RetryEvents:      events,
 		CreatedAt:        start,
-	})
+	}, tb, raw, res.Body)
+
+	if h.Metrics != nil {
+		h.Metrics.IncRequest(cand.Provider.ID, body.Model, "ok")
+		h.Metrics.AddTokens(cand.Provider.ID, "prompt", cost.PromptTokens)
+		h.Metrics.AddTokens(cand.Provider.ID, "completion", cost.CompletionTokens)
+		h.Metrics.AddCost(cand.Provider.ID, body.Model, cost.USD)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	// Responses over the idempotency cap are served but not stored; flag it so
@@ -348,6 +372,12 @@ func writeToolUnsupported(w http.ResponseWriter, cands []router.Candidate) {
 // writeCircuitOpen writes the 503 returned when every candidate's breaker is
 // open, naming the providers that were skipped.
 func writeCircuitOpen(w http.ResponseWriter, open []router.Candidate) {
+	writeJSON(w, http.StatusServiceUnavailable, circuitOpenEnvelope(open))
+}
+
+// circuitOpenEnvelope builds the 503 body for a circuit-open rejection, shared
+// by the writer and the trace body so both stay byte-identical.
+func circuitOpenEnvelope(open []router.Candidate) map[string]any {
 	seen := map[string]bool{}
 	var ids []string
 	for _, c := range open {
@@ -357,17 +387,23 @@ func writeCircuitOpen(w http.ResponseWriter, open []router.Candidate) {
 		}
 	}
 	msg := fmt.Sprintf("all candidate providers are circuit-open (skipped: %s); retry later", strings.Join(ids, ", "))
-	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+	return map[string]any{
 		"error": map[string]any{"message": msg, "type": "relaymeter_error", "code": "circuit_open"},
-	})
+	}
+}
+
+// circuitOpenBody marshals a circuit-open envelope for the stored trace body.
+func circuitOpenBody(cand router.Candidate) []byte {
+	b, _ := json.Marshal(circuitOpenEnvelope([]router.Candidate{cand}))
+	return append(b, '\n')
 }
 
 // completeWithFailover runs the non-stream request through the retry/failover
 // loop and returns the successful result (or the last error). Retry events are
 // one per retry, so retry_count == len(events).
-func (h *Handler) completeWithFailover(r *http.Request, alias string, raw []byte, cands []router.Candidate) (*provider.CompleteResult, router.Candidate, []store.RetryEvent, error) {
+func (h *Handler) completeWithFailover(r *http.Request, alias string, raw []byte, cands []router.Candidate, tb *trace.Builder) (*provider.CompleteResult, router.Candidate, []store.RetryEvent, error) {
 	var res *provider.CompleteResult
-	cand, events, err := h.runWithRetry(r.Context(), cands, func(ctx context.Context, c router.Candidate) error {
+	cand, events, err := h.runWithRetry(r.Context(), cands, tb, func(ctx context.Context, c router.Candidate) error {
 		apiKey, e := h.Sealer.Open(c.Provider.APIKeyEnc)
 		if e != nil {
 			h.Log.Error("unseal provider key failed", "provider", c.Provider.ID, "err", e)
@@ -391,7 +427,7 @@ func (h *Handler) completeWithFailover(r *http.Request, alias string, raw []byte
 // request that exhausted its retry budget. The status mapping follows the last
 // error: 429 → 429 (client should back off), 4xx → its code, 5xx → 502, timeout
 // → 504.
-func (h *Handler) writeCompleteError(w http.ResponseWriter, key store.APIKey, reqID, alias string, cand router.Candidate, events []store.RetryEvent, err error, start time.Time) {
+func (h *Handler) writeCompleteError(w http.ResponseWriter, key store.APIKey, reqID, alias string, cand router.Candidate, events []store.RetryEvent, err error, start time.Time, tb *trace.Builder, reqBody []byte) {
 	// A circuit-open rejection is reported to the client as 503. Two cases share
 	// the wire response but differ in attribution: one where an upstream was
 	// already touched (mid-request open -> 'failed'), and one where nothing was
@@ -411,24 +447,38 @@ func (h *Handler) writeCompleteError(w http.ResponseWriter, key store.APIKey, re
 		}
 		// errCircuitOpen (all skipped): leave provider_id empty so a provider that
 		// was never contacted is not counted in per-provider usage dashboards.
-		h.record(key, reqID, alias, row)
+		tb.Append("circuit_open", row.ProviderID, "opened mid-request")
+		tb.Append("error", row.ProviderID, "circuit_open 503")
+		h.emit(key, reqID, alias, row, tb, reqBody, circuitOpenBody(cand))
+		if h.Metrics != nil {
+			h.Metrics.IncRequest(row.ProviderID, alias, row.Status)
+		}
 		writeCircuitOpen(w, []router.Candidate{cand})
 		return
 	}
+
 	status, code := statusForErr(err)
+	var respBody []byte
 	var ue *provider.UpstreamError
 	if errors.As(err, &ue) && ue.Kind == provider.ErrUpstream4xx {
 		// A client-side 4xx from the upstream is passed through verbatim.
+		respBody = nonEmptyJSON(ue.Body)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(ue.Status)
-		_, _ = w.Write(nonEmptyJSON(ue.Body))
+		_, _ = w.Write(respBody)
+	} else {
+		respBody = jsonErrBody(status, code, "upstream request failed")
 	}
-	h.record(key, reqID, alias, store.RequestRow{
+	tb.Append("error", cand.Provider.ID, fmt.Sprintf("%s %d", code, status))
+	h.emit(key, reqID, alias, store.RequestRow{
 		ProviderID: cand.Provider.ID, UpstreamModel: cand.Target.UpstreamModel,
 		HTTPStatus: status, Status: "failed", ErrorCode: code,
 		RetryCount: len(events), RetryEvents: events,
 		TotalMs: elapsedMs(start, h.now()), CreatedAt: start,
-	})
+	}, tb, reqBody, respBody)
+	if h.Metrics != nil {
+		h.Metrics.IncRequest(cand.Provider.ID, alias, "failed")
+	}
 	if !(errors.As(err, &ue) && ue.Kind == provider.ErrUpstream4xx) {
 		writeErr(w, status, code, "upstream request failed")
 	}
@@ -539,8 +589,10 @@ func (h *Handler) record(key store.APIKey, reqID, alias string, row store.Reques
 	}
 }
 
-func (h *Handler) recordErr(key store.APIKey, reqID, alias string, cand router.Candidate, events []store.RetryEvent, httpStatus int, status, code string, start time.Time) {
-	h.record(key, reqID, alias, store.RequestRow{
+// emitErr records a streaming-pre-open failure (no body yet) as a requests row
+// plus a trace, and updates metrics. tb may be nil.
+func (h *Handler) emitErr(key store.APIKey, reqID, alias string, cand router.Candidate, events []store.RetryEvent, httpStatus int, status, code string, start time.Time, tb *trace.Builder, reqBody, respBody []byte) {
+	h.emit(key, reqID, alias, store.RequestRow{
 		ProviderID:    cand.Provider.ID,
 		UpstreamModel: cand.Target.UpstreamModel,
 		HTTPStatus:    httpStatus,
@@ -551,7 +603,10 @@ func (h *Handler) recordErr(key store.APIKey, reqID, alias string, cand router.C
 		RetryEvents:   events,
 		TotalMs:       elapsedMs(start, h.now()),
 		CreatedAt:     start,
-	})
+	}, tb, reqBody, respBody)
+	if h.Metrics != nil {
+		h.Metrics.IncRequest(cand.Provider.ID, alias, status)
+	}
 }
 
 // writeUpstreamError writes an error response for a failure that occurred

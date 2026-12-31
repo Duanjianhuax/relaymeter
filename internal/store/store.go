@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -463,4 +464,79 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// ---- traces ----
+
+// InsertTrace writes the replayable trace for a request (T4). Events is the
+// JSON array rendered from the request's timeline.
+func (s *Store) InsertTrace(ctx context.Context, t TraceRow) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO traces(request_id,request_preview,request_sha256,response_preview,response_sha256,events)
+VALUES(?,?,?,?,?,?)
+ON CONFLICT(request_id) DO UPDATE SET
+  request_preview=excluded.request_preview, request_sha256=excluded.request_sha256,
+  response_preview=excluded.response_preview, response_sha256=excluded.response_sha256,
+  events=excluded.events`,
+		t.RequestID, t.RequestPreview, t.RequestSHA256, t.ResponsePreview, t.ResponseSHA256, t.Events)
+	return err
+}
+
+// GetTrace returns the trace for a request id, or ErrNotFound.
+func (s *Store) GetTrace(ctx context.Context, requestID string) (TraceRow, error) {
+	var t TraceRow
+	var events sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+SELECT request_id,request_preview,request_sha256,response_preview,response_sha256,events
+FROM traces WHERE request_id=?`, requestID).
+		Scan(&t.RequestID, &t.RequestPreview, &t.RequestSHA256, &t.ResponsePreview, &t.ResponseSHA256, &events)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TraceRow{}, ErrNotFound
+	}
+	if err != nil {
+		return TraceRow{}, err
+	}
+	t.Events = events.String
+	return t, nil
+}
+
+// ListRequestsFiltered returns recent requests, newest first, filtering by
+// optional status and alias (empty = no filter). limit is caller-clamped.
+func (s *Store) ListRequestsFiltered(ctx context.Context, limit int, status, alias string) ([]RequestRow, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	q := `SELECT id,key_id,tenant,alias,provider_id,upstream_model,status,http_status,stream,
+  prompt_tokens,completion_tokens,estimated,cost_usd,ttfb_ms,total_ms,retry_count,error_code,retry_events,created_at
+FROM requests`
+	var conds []string
+	var args []any
+	if status != "" {
+		conds = append(conds, "status=?")
+		args = append(args, status)
+	}
+	if alias != "" {
+		conds = append(conds, "alias=?")
+		args = append(args, alias)
+	}
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY created_at DESC, id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RequestRow
+	for rows.Next() {
+		r, err := scanRequest(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

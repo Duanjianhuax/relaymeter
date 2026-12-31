@@ -10,9 +10,9 @@ English | [简体中文](README.zh-CN.md)
 > providers with weights (smooth weighted round-robin) and a standby (weight 0)
 > taken over on primary failure. Each API key has an RPM window and a daily
 > budget. Native Anthropic (Messages API) and DashScope adapters are in. Retries
-> with backoff, a per-provider circuit breaker, and idempotent replay via
-> `X-Request-Id` are in (M3 part 1–3); trace replay and metrics are next.
-> Remaining gaps are in the [Roadmap](#roadmap) — nothing is left implicit.
+> with backoff, a per-provider circuit breaker, idempotent replay via
+> `X-Request-Id`, request traces, Prometheus metrics, and a read-only admin API
+> are all in (M3). Remaining gaps are in the [Roadmap](#roadmap).
 
 ## What works today
 
@@ -128,9 +128,9 @@ English | [简体中文](README.zh-CN.md)
 | Retry with backoff, attempt budget | ✅ implemented (M3 part 1) |
 | Circuit breaker (5 faults / 30s / 1 half-open probe) | ✅ implemented (M3 part 2) |
 | Idempotent replay (`X-Request-Id`, non-stream, ≤64KB) | ✅ implemented (M3 part 3) |
-| Trace replay, Prometheus metrics | Milestone 3 |
+| Trace replay, Prometheus metrics | ✅ implemented (M3 part 4) |
 | Web console (Vue 3) | Milestone 4 |
-| Admin API | not started — providers/keys are seeded from a YAML file |
+| Admin API (read-only traces/requests/metrics) | ✅ implemented (M3 part 4) — providers/keys still seeded from YAML |
 
 ## Quick start
 
@@ -151,8 +151,8 @@ cp bootstrap.example.yaml bootstrap.yaml    # seed one provider, one alias, one 
 | `RELAYMETER_DB_PATH` | SQLite file path, default `./relaymeter.db` |
 | `RELAYMETER_BOOTSTRAP` | path to the YAML seed file |
 | `RELAYMETER_LOG_LEVEL` | `debug` / `info` / `warn` / `error` |
-| `RELAYMETER_ADMIN_ADDR` | reserved for the admin API (unused in M1) |
-| `RELAYMETER_ADMIN_TOKEN` | reserved for the admin API (unused in M1) |
+| `RELAYMETER_ADMIN_ADDR` | admin API + `/metrics` listen address, default `127.0.0.1:9090` |
+| `RELAYMETER_ADMIN_TOKEN` | **required to enable the admin API** — without it the admin listener never starts (fail-closed) |
 
 ### Send a request
 
@@ -187,6 +187,47 @@ upstream (the last two still record consumed cost); `error` marks a gateway-side
 rejection that never reached an upstream (bad auth / unknown alias / unsupported
 parameter / rate limit / over budget), with `cost_usd = 0`.
 
+### Observe: admin API + metrics
+
+The admin API and `/metrics` listen on a **separate** port (`RELAYMETER_ADMIN_ADDR`,
+default `127.0.0.1:9090`) so alias/provider labels never leak through the
+client-facing port. It is **fail-closed**: if `RELAYMETER_ADMIN_TOKEN` is unset
+the listener is not started (a `WARN` is logged). Every endpoint except
+`/admin/healthz` requires the `X-Admin-Token` header (compared in constant time);
+a wrong or missing token returns `401 {"error":"unauthorized"}`.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /admin/healthz` | `{"status":"ok","version":"..."}` — probe, no token |
+| `GET /admin/traces?id=<request_id>` | one request's replayable trace; `404` if absent |
+| `GET /admin/requests?limit=50&status=&alias=` | recent requests, newest first; `limit` clamped to 200 |
+| `GET /metrics` | Prometheus text exposition |
+
+```bash
+curl -s -H "X-Admin-Token: $TOKEN" http://127.0.0.1:9090/admin/traces?id=<id>
+curl -s -H "X-Admin-Token: $TOKEN" http://127.0.0.1:9090/metrics
+```
+
+Every request writes a trace (keyed by its request id) with a JSON `events`
+timeline — `attempt` / `retry` / `failover` / `circuit_open` / `error` / `done`,
+plus a `truncated` marker past 64 events — and a body preview truncated to 200
+runes with a full-body sha256.
+
+Five metrics are exposed (labels never include `key_id`/`tenant`; an untouched
+upstream is `provider="unknown"`; `status` matches the four `requests.status`
+values):
+
+| Metric | Labels |
+|---|---|
+| `relaymeter_requests_total` | `provider`, `alias`, `status` |
+| `relaymeter_tokens_total` | `provider`, `type` (`prompt`\|`completion`) |
+| `relaymeter_cost_usd_total` | `provider`, `alias` |
+| `relaymeter_upstream_latency_seconds` | `provider` (histogram, buckets 0.05…30) |
+| `relaymeter_idempotent_replays_total` | — |
+
+Idempotent replays bump only `relaymeter_idempotent_replays_total`: they produce
+no upstream call, no `requests_total`, and no trace row.
+
 ## Layout
 
 ```
@@ -198,6 +239,9 @@ internal/provider/     OpenAI-compatible upstream adapter (complete + SSE stream
 internal/router/       alias → provider resolution
 internal/metering/     token counting and cost calculation
 internal/proxy/        HTTP handlers: auth, routing, forwarding, SSE stream, persistence
+internal/trace/        per-request event timeline + preview/sha256
+internal/metrics/      hand-written Prometheus exposition (5 series, no third-party dep)
+internal/admin/        admin API + /metrics (separate port, token fail-closed)
 ```
 
 ## Stack

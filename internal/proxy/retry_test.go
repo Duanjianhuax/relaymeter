@@ -233,7 +233,7 @@ func TestClientCancelNoRetry(t *testing.T) {
 	// the budget; a canceled ctx must stop after the first attempt.
 	cands := []router.Candidate{{Provider: store.Provider{ID: "p"}}}
 	var attempts int
-	_, events, _ := h.runWithRetry(ctx, cands, func(context.Context, router.Candidate) error {
+	_, events, _ := h.runWithRetry(ctx, cands, nil, func(context.Context, router.Candidate) error {
 		attempts++
 		return &provider.UpstreamError{Kind: provider.ErrUpstream5xx, Status: 500}
 	})

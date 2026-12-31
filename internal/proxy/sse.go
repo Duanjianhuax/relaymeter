@@ -11,18 +11,19 @@ import (
 	"github.com/Duanjianhuax/relaymeter/internal/provider"
 	"github.com/Duanjianhuax/relaymeter/internal/router"
 	"github.com/Duanjianhuax/relaymeter/internal/store"
+	"github.com/Duanjianhuax/relaymeter/internal/trace"
 )
 
 // handleStream serves a streaming (SSE) chat completion. It opens the upstream
 // stream (failing over across candidates only before any bytes reach the
 // client), forwards each frame as it arrives, meters usage as the stream is
 // parsed, and records the request even when the client disconnects mid-stream.
-func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store.APIKey, reqID, alias string, raw []byte, cands []router.Candidate, start time.Time) {
+func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store.APIKey, reqID, alias string, raw []byte, cands []router.Candidate, start time.Time, tb *trace.Builder) {
 	// Open a stream, retrying / failing over only before any response bytes are
 	// written. Once a session is live we commit to it — no retry after the first
 	// frame (see the firstOut guard below).
 	var sess provider.StreamSession
-	cand, events, openErr := h.runWithRetry(r.Context(), cands, func(ctx context.Context, c router.Candidate) error {
+	cand, events, openErr := h.runWithRetry(r.Context(), cands, tb, func(ctx context.Context, c router.Candidate) error {
 		apiKey, err := h.Sealer.Open(c.Provider.APIKeyEnc)
 		if err != nil {
 			h.Log.Error("unseal provider key failed", "provider", c.Provider.ID, "err", err)
@@ -45,15 +46,20 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store
 			// All skipped (nothing reached the upstream) -> 'error'; opened
 			// mid-request (an attempt already failed) -> 'failed'. Both 503.
 			status := "error"
+			prov := ""
 			if errors.Is(openErr, errCircuitOpenMid) {
 				status = "failed"
+				prov = cand.Provider.ID
 			}
-			h.recordErr(key, reqID, alias, cand, events, http.StatusServiceUnavailable, status, "circuit_open", start)
+			tb.Append("circuit_open", prov, "opened mid-request")
+			tb.Append("error", prov, "circuit_open 503")
+			h.emitErr(key, reqID, alias, cand, events, http.StatusServiceUnavailable, status, "circuit_open", start, tb, raw, circuitOpenBody(cand))
 			writeCircuitOpen(w, []router.Candidate{cand})
 			return
 		}
 		status, code := statusForErr(openErr)
-		h.recordErr(key, reqID, alias, cand, events, status, "failed", code, start)
+		tb.Append("error", "", code+" stream_open")
+		h.emitErr(key, reqID, alias, cand, events, status, "failed", code, start, tb, raw, nil)
 		writeUpstreamError(w, openErr)
 		return
 	}
@@ -123,7 +129,10 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store
 	}
 
 	cost := meterStream(raw, sess, cand)
-	h.record(key, reqID, alias, store.RequestRow{
+	if status == "ok" || status == "failed" {
+		tb.Append("done", cand.Provider.ID, "stream")
+	}
+	row := store.RequestRow{
 		ProviderID:       cand.Provider.ID,
 		UpstreamModel:    cand.Target.UpstreamModel,
 		HTTPStatus:       http.StatusOK,
@@ -139,7 +148,14 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store
 		RetryEvents:      events,
 		ErrorCode:        errCode,
 		CreatedAt:        start,
-	})
+	}
+	h.emit(key, reqID, alias, row, tb, raw, nil)
+	if h.Metrics != nil {
+		h.Metrics.IncRequest(cand.Provider.ID, alias, status)
+		h.Metrics.AddTokens(cand.Provider.ID, "prompt", cost.PromptTokens)
+		h.Metrics.AddTokens(cand.Provider.ID, "completion", cost.CompletionTokens)
+		h.Metrics.AddCost(cand.Provider.ID, alias, cost.USD)
+	}
 }
 
 // meterStream derives cost from the session's accumulated usage, falling back

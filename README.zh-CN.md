@@ -8,7 +8,8 @@
 > 一个模型别名可由多个 provider 按权重服务（平滑加权轮询），并可用 `weight=0` 的备用 provider
 > 在主侧失败时接管；每个 API Key 有 RPM 窗口与每日预算；原生 Anthropic（Messages API）与
 > DashScope 适配器均已接入。带退避的重试、按 provider 熔断、以及基于 `X-Request-Id` 的幂等重放
-> 已就位（M3 第 1–3 部分）；trace 回放与指标进入下一步。剩余缺口都在「路线图」里写明，不留隐含窟窿。
+> 已就位（M3）：带退避的重试、按 provider 熔断、基于 `X-Request-Id` 的幂等重放、请求 trace、
+> Prometheus 指标、以及只读 admin API。剩余缺口都在「路线图」里写明。
 
 ## 已经能做什么
 
@@ -91,9 +92,9 @@
 | 带退避的重试、尝试总预算 | ✅ 已实现（M3 第 1 部分） |
 | 熔断（5 次故障 / 30s / 半开探测 1 个） | ✅ 已实现（M3 第 2 部分） |
 | 幂等重放（`X-Request-Id`，非流式，≤64KB） | ✅ 已实现（M3 第 3 部分） |
-| Trace 回放、Prometheus 指标 | M3 |
+| Trace 回放、Prometheus 指标 | ✅ 已实现（M3 第 4 部分） |
 | Web 控制台（Vue 3） | M4 |
-| Admin API | 未开始 —— provider/密钥目前用 YAML 种子文件写入 |
+| Admin API（只读 traces/requests/metrics） | ✅ 已实现（M3 第 4 部分）—— provider/密钥仍用 YAML 种子文件写入 |
 
 ## 快速开始
 
@@ -114,8 +115,8 @@ cp bootstrap.example.yaml bootstrap.yaml    # 种子：1 个 provider、1 个别
 | `RELAYMETER_DB_PATH` | SQLite 文件路径，默认 `./relaymeter.db` |
 | `RELAYMETER_BOOTSTRAP` | YAML 种子文件路径 |
 | `RELAYMETER_LOG_LEVEL` | `debug` / `info` / `warn` / `error` |
-| `RELAYMETER_ADMIN_ADDR` | 预留给 Admin API（M1 未使用） |
-| `RELAYMETER_ADMIN_TOKEN` | 预留给 Admin API（M1 未使用） |
+| `RELAYMETER_ADMIN_ADDR` | Admin API + `/metrics` 监听地址，默认 `127.0.0.1:9090` |
+| `RELAYMETER_ADMIN_TOKEN` | **启用 admin API 的必备项** —— 未设置则 admin 端口根本不启动（fail-closed） |
 
 ### 发一个请求
 
@@ -147,6 +148,43 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 前三者触达了上游（后两者仍记录已消耗成本）；`error` 表示网关侧拒绝、未触达上游
 （鉴权失败 / 别名不存在 / 参数不支持 / 限流 / 超预算），`cost_usd = 0`。
 
+### 观测：admin API 与 /metrics
+
+admin API 与 `/metrics` 监听在**独立端口**（`RELAYMETER_ADMIN_ADDR`，默认
+`127.0.0.1:9090`），避免 alias/provider 这类 label 从面向客户端的端口泄露。它 **fail-closed**：
+未设置 `RELAYMETER_ADMIN_TOKEN` 时不启动 admin 端口（仅打一条 WARN）。除 `/admin/healthz`
+外，每个端点都要求 `X-Admin-Token` 头（常量时间比较）；token 错或缺失 → `401 {"error":"unauthorized"}`。
+
+| 端点 | 用途 |
+|---|---|
+| `GET /admin/healthz` | `{"status":"ok","version":"..."}` —— 探活，无需 token |
+| `GET /admin/traces?id=<request_id>` | 单条可回放 trace；不存在 → `404` |
+| `GET /admin/requests?limit=50&status=&alias=` | 最近请求，按时间倒序；`limit` 上限 200 |
+| `GET /metrics` | Prometheus 文本暴露格式 |
+
+```bash
+curl -s -H "X-Admin-Token: $TOKEN" http://127.0.0.1:9090/admin/traces?id=<id>
+curl -s -H "X-Admin-Token: $TOKEN" http://127.0.0.1:9090/metrics
+```
+
+每个请求都会写一条 trace（按请求 id 索引），`events` 是按时间升序的 JSON 数组
+——`attempt` / `retry` / `failover` / `circuit_open` / `error` / `done`，超过 64 条时补一条
+`truncated`——以及按 200 rune 截断的 body preview 和整段 body 的 sha256。
+
+暴露 5 个指标（label 绝不含 `key_id`/`tenant`；未触达上游时 `provider="unknown"`；
+`status` 取值与 `requests.status` 的四值一致）：
+
+| 指标 | label |
+|---|---|
+| `relaymeter_requests_total` | `provider`、`alias`、`status` |
+| `relaymeter_tokens_total` | `provider`、`type`（`prompt`\|`completion`）|
+| `relaymeter_cost_usd_total` | `provider`、`alias` |
+| `relaymeter_upstream_latency_seconds` | `provider`（直方图，桶 0.05…30）|
+| `relaymeter_idempotent_replays_total` | 无 |
+
+幂等重放只让 `relaymeter_idempotent_replays_total` 加一：它不触达上游、不增 `requests_total`、
+不写 trace 行。
+
 ## 目录结构
 
 ```
@@ -158,6 +196,9 @@ internal/provider/     OpenAI 兼容上游适配器（非流式 + SSE 流式）
 internal/router/       别名 → provider 解析
 internal/metering/     token 计量与成本计算
 internal/proxy/        HTTP 层：鉴权、路由、转发、SSE 流、落库
+internal/trace/        每请求 trace 时间线（events）+ preview/sha256
+internal/metrics/      手写 Prometheus 暴露（5 个系列，无第三方依赖）
+internal/admin/        admin API + /metrics（独立端口，token fail-closed）
 ```
 
 ## 技术栈

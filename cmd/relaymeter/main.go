@@ -13,8 +13,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Duanjianhuax/relaymeter/internal/admin"
 	"github.com/Duanjianhuax/relaymeter/internal/config"
 	"github.com/Duanjianhuax/relaymeter/internal/cryptoutil"
+	"github.com/Duanjianhuax/relaymeter/internal/metrics"
 	"github.com/Duanjianhuax/relaymeter/internal/proxy"
 	"github.com/Duanjianhuax/relaymeter/internal/quota"
 	"github.com/Duanjianhuax/relaymeter/internal/router"
@@ -93,7 +95,8 @@ func run() error {
 	rt := router.New(st)
 	limiter := quota.New(st, nil)
 	breakers := proxy.NewBreakers(nil)
-	h := &proxy.Handler{Store: st, Router: rt, Sealer: sealer, Quota: limiter, Breakers: breakers, Log: log}
+	reg := metrics.New()
+	h := &proxy.Handler{Store: st, Router: rt, Sealer: sealer, Quota: limiter, Breakers: breakers, Metrics: reg, Log: log}
 
 	mux := http.NewServeMux()
 	h.Routes(mux)
@@ -104,7 +107,18 @@ func run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
+	// Admin listener: fail-closed. Without RELAYMETER_ADMIN_TOKEN it never starts.
+	errCh := make(chan error, 2)
+	adminSrv := buildAdminServer(cfg, st, reg, log)
+	if adminSrv != nil {
+		go func() {
+			log.Info("admin listening", "addr", cfg.AdminAddr)
+			if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
+
 	go func() {
 		log.Info("data plane listening", "addr", cfg.ListenAddr, "version", version)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -121,7 +135,26 @@ func run() error {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if adminSrv != nil {
+		_ = adminSrv.Shutdown(shutdownCtx)
+	}
 	return srv.Shutdown(shutdownCtx)
+}
+
+// buildAdminServer constructs the admin listener, or returns nil (with a WARN)
+// when RELAYMETER_ADMIN_TOKEN is unset — the admin/metrics surface is
+// fail-closed and never listens without a token.
+func buildAdminServer(cfg *config.Config, st *store.Store, reg *metrics.Registry, log *slog.Logger) *http.Server {
+	if cfg.AdminToken == "" {
+		log.Warn("admin disabled: RELAYMETER_ADMIN_TOKEN unset")
+		return nil
+	}
+	as := &admin.Server{Store: st, Metrics: reg, Token: cfg.AdminToken, Version: version}
+	return &http.Server{
+		Addr:              cfg.AdminAddr,
+		Handler:           as.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 }
 
 func newLogger(level string) *slog.Logger {

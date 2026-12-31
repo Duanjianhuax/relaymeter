@@ -3,12 +3,14 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand"
 	"time"
 
 	"github.com/Duanjianhuax/relaymeter/internal/provider"
 	"github.com/Duanjianhuax/relaymeter/internal/router"
 	"github.com/Duanjianhuax/relaymeter/internal/store"
+	"github.com/Duanjianhuax/relaymeter/internal/trace"
 )
 
 // Retry budget and backoff (M3-1). One client request may make at most
@@ -120,7 +122,7 @@ type attemptFunc func(ctx context.Context, cand router.Candidate) error
 // breakerFault errors count toward opening; 429 and non-auth 4xx are neutral;
 // a success closes. If the active provider's breaker opens mid-request, the
 // loop stops hitting it and returns errCircuitOpen.
-func (h *Handler) runWithRetry(ctx context.Context, cands []router.Candidate, attempt attemptFunc) (router.Candidate, []store.RetryEvent, error) {
+func (h *Handler) runWithRetry(ctx context.Context, cands []router.Candidate, tb *trace.Builder, attempt attemptFunc) (router.Candidate, []store.RetryEvent, error) {
 	events := make([]store.RetryEvent, 0, maxAttempts-1)
 	var lastCand router.Candidate
 	var lastErr error
@@ -135,16 +137,29 @@ func (h *Handler) runWithRetry(ctx context.Context, cands []router.Candidate, at
 		cand := cands[ci]
 		if h.Breakers != nil && !h.Breakers.Acquire(cand.Provider.ID) {
 			// This provider is open (or a half-open probe is in flight): skip it.
+			if tb != nil {
+				tb.Append("circuit_open", "", "skipped "+cand.Provider.ID)
+			}
 			ci++
 			continue
 		}
 		if total > 0 && cand.Provider.ID == prevProvider {
-			h.sleep(backoffDelay(total - 1))
+			delay := backoffDelay(total - 1)
+			if tb != nil {
+				tb.Append("retry", cand.Provider.ID, fmt.Sprintf("%d backoff=%s", errStatus(lastErr), delay))
+			}
+			h.sleep(delay)
+		}
+		if tb != nil {
+			tb.Append("attempt", cand.Provider.ID, cand.Model.Alias+" / "+cand.Target.UpstreamModel)
 		}
 		start := h.now()
 		err := attempt(ctx, cand)
 		total++
 		lastCand = cand
+		if h.Metrics != nil {
+			h.Metrics.ObserveLatency(cand.Provider.ID, h.now().Sub(start).Seconds())
+		}
 
 		if err == nil {
 			if h.Breakers != nil {
@@ -190,6 +205,9 @@ func (h *Handler) runWithRetry(ctx context.Context, cands []router.Candidate, at
 			// to the client so it backs off — do not burn budget re-hitting it.
 			if ci+1 < len(cands) {
 				ci++
+				if tb != nil {
+					tb.Append("failover", cands[ci].Provider.ID, "from "+cand.Provider.ID)
+				}
 				continue
 			}
 			break
@@ -198,6 +216,9 @@ func (h *Handler) runWithRetry(ctx context.Context, cands []router.Candidate, at
 		// else retry the same one (backoff applied at the top of the next loop).
 		if ci+1 < len(cands) {
 			ci++
+			if tb != nil {
+				tb.Append("failover", cands[ci].Provider.ID, "from "+cand.Provider.ID)
+			}
 		}
 	}
 	if total == 0 {
@@ -208,4 +229,14 @@ func (h *Handler) runWithRetry(ctx context.Context, cands []router.Candidate, at
 		return router.Candidate{}, events, errCircuitOpen
 	}
 	return lastCand, events, lastErr
+}
+
+// errStatus extracts an upstream HTTP status for a trace detail, or 0 when the
+// error carries none (timeout / connection failure).
+func errStatus(err error) int {
+	var ue *provider.UpstreamError
+	if errors.As(err, &ue) {
+		return ue.Status
+	}
+	return 0
 }
