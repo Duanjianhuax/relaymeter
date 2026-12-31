@@ -34,6 +34,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /admin/traces", s.auth(http.HandlerFunc(s.traces)))
 	mux.Handle("GET /admin/requests", s.auth(http.HandlerFunc(s.requests)))
 	mux.Handle("GET /metrics", s.auth(http.HandlerFunc(s.metrics)))
+	// The console HTML is served without a token so the page can render and ask
+	// for one; every /admin/* call it makes still carries X-Admin-Token.
+	mux.Handle("GET /ui/", uiHandler())
 	return mux
 }
 

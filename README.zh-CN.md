@@ -93,7 +93,7 @@
 | 熔断（5 次故障 / 30s / 半开探测 1 个） | ✅ 已实现（M3 第 2 部分） |
 | 幂等重放（`X-Request-Id`，非流式，≤64KB） | ✅ 已实现（M3 第 3 部分） |
 | Trace 回放、Prometheus 指标 | ✅ 已实现（M3 第 4 部分） |
-| Web 控制台（Vue 3） | M4 |
+| Web 控制台（Vue 3） | ✅ 已实现（M4） |
 | Admin API（只读 traces/requests/metrics） | ✅ 已实现（M3 第 4 部分）—— provider/密钥仍用 YAML 种子文件写入 |
 
 ## 快速开始
@@ -184,6 +184,30 @@ curl -s -H "X-Admin-Token: $TOKEN" http://127.0.0.1:9090/metrics
 
 幂等重放只让 `relaymeter_idempotent_replays_total` 加一：它不触达上游、不增 `requests_total`、
 不写 trace 行。
+
+### 观测：Web 控制台（`/ui/`）
+
+单页运维台已 embed 进二进制，挂在 `/ui/`（admin 端口，HTML 本身无需 token）。先构建前端，
+再重建二进制让新产物 embed 进去：
+
+```bash
+make web     # cd web && npm ci && npm run build → internal/admin/dist/
+make build   # 通过 //go:embed 把 dist/ 打进 ./relaymeter
+```
+
+打开 `http://127.0.0.1:9090/ui/`，把 `RELAYMETER_ADMIN_TOKEN` 填进右上角 token 输入框
+（存 `sessionStorage`，以 `X-Admin-Token` 发出）。未填前页面显示「未授权」、不发任何
+`/admin/*` 请求。控制台只读既有的 admin 端点，不新增 API 面。
+
+**Prometheus 抓取**：`/metrics` 同样要 token，抓取配置必须带上 `X-Admin-Token` 头，
+否则每次 scrape 都是 `401`：
+
+```yaml
+scrape_configs:
+  - job_name: relaymeter
+    static_configs: [{ targets: ['127.0.0.1:9090'] }]
+    authorization: { type: Bearer, credentials: '<token>' }  # 或 headers: { X-Admin-Token: '<token>' }
+```
 
 ## 目录结构
 

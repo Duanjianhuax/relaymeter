@@ -129,7 +129,7 @@ English | [简体中文](README.zh-CN.md)
 | Circuit breaker (5 faults / 30s / 1 half-open probe) | ✅ implemented (M3 part 2) |
 | Idempotent replay (`X-Request-Id`, non-stream, ≤64KB) | ✅ implemented (M3 part 3) |
 | Trace replay, Prometheus metrics | ✅ implemented (M3 part 4) |
-| Web console (Vue 3) | Milestone 4 |
+| Web console (Vue 3) | ✅ implemented (M4) |
 | Admin API (read-only traces/requests/metrics) | ✅ implemented (M3 part 4) — providers/keys still seeded from YAML |
 
 ## Quick start
@@ -227,6 +227,32 @@ values):
 
 Idempotent replays bump only `relaymeter_idempotent_replays_total`: they produce
 no upstream call, no `requests_total`, and no trace row.
+
+### Observe: web console (`/ui/`)
+
+A single-page ops console is embedded in the binary at `/ui/` (served on the
+admin port, no token needed for the HTML itself). Build it first, then rebuild
+the binary so the fresh assets get embedded:
+
+```bash
+make web     # cd web && npm ci && npm run build → internal/admin/dist/
+make build   # embeds dist/ into ./relaymeter via //go:embed
+```
+
+Open `http://127.0.0.1:9090/ui/` and paste your `RELAYMETER_ADMIN_TOKEN` into the
+token box (kept in `sessionStorage`, sent as `X-Admin-Token`). Until you do, the
+page shows `未授权` and sends no `/admin/*` requests. The console reads only the
+existing admin endpoints — no extra API surface.
+
+**Prometheus scraping:** `/metrics` requires the token too, so a scrape config
+must send the `X-Admin-Token` header or every scrape gets `401`:
+
+```yaml
+scrape_configs:
+  - job_name: relaymeter
+    static_configs: [{ targets: ['127.0.0.1:9090'] }]
+    authorization: { type: Bearer, credentials: '<token>' }  # or headers: { X-Admin-Token: '<token>' }
+```
 
 ## Layout
 

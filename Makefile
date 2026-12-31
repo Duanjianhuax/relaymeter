@@ -9,6 +9,11 @@ build:
 run:
 	go run ./cmd/relaymeter
 
+# Build the embedded ops console into internal/admin/dist, then the binary picks
+# it up via //go:embed. Run `make build` afterwards to embed fresh assets.
+web:
+	cd web && npm ci && npm run build
+
 test:
 	go test ./...
 
