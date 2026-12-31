@@ -30,6 +30,14 @@ const maxBody = 8 << 20 // 8 MiB
 // previewLimit is the number of bytes kept in trace previews.
 const previewLimit = 200
 
+// idempotency tunables (T3). A non-stream response larger than idemMaxBody is
+// not made replayable (it would bloat the table); a running claim older than
+// idemStaleAfter is presumed crashed and may be reclaimed.
+const (
+	idemMaxBody    = 64 << 10
+	idemStaleAfter = 60 * time.Second
+)
+
 // Handler serves the OpenAI-compatible data plane.
 type Handler struct {
 	Store    *store.Store
@@ -193,6 +201,41 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		cands = live
 	}
 
+	// Idempotency: a non-stream request carrying X-Request-Id executes at most
+	// once. The claim is taken BEFORE the quota gate — a replay or a 409 is not a
+	// real request and must not consume RPM or be blocked by the daily budget.
+	// A streaming request never participates (SSE cannot be replayed).
+	idemKey := ""
+	if !body.Stream {
+		idemKey = r.Header.Get("X-Request-Id")
+	}
+	var idemDone bool
+	if idemKey != "" {
+		claim, err := h.Store.ClaimIdempotency(r.Context(), idemKey, h.now(), idemStaleAfter)
+		if err != nil {
+			h.Log.Error("idempotency claim failed", "req", reqID, "idem", idemKey, "err", err)
+			writeErr(w, http.StatusInternalServerError, "internal_error", "idempotency lookup failed")
+			return
+		}
+		switch claim.Outcome {
+		case store.IdemRunning:
+			writeIdemError(w, http.StatusConflict, "request_in_progress", "a request with this X-Request-Id is still in progress")
+			return
+		case store.IdemReplay:
+			w.Header().Set("Content-Type", orJSON(claim.ContentType))
+			w.Header().Set("X-Idempotent-Replay", "true")
+			w.WriteHeader(claim.HTTPStatus)
+			_, _ = w.Write(claim.Body)
+			return
+		case store.IdemClaimed:
+			defer func() {
+				if !idemDone {
+					_ = h.Store.ReleaseIdempotency(context.Background(), idemKey)
+				}
+			}()
+		}
+	}
+
 	// Quota gate: RPM + daily budget per key. Reject before touching upstream.
 	if h.Quota != nil {
 		if err := h.Quota.Allow(r.Context(), key); err != nil {
@@ -216,6 +259,13 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	res, cand, events, err := h.completeWithFailover(r, body.Model, raw, cands)
 	if err != nil {
+		// A failure is a deterministic result too: store it so the same
+		// X-Request-Id replays the same status/body instead of re-hitting upstream.
+		// Client cancel is not a result — release and let a retry re-execute.
+		if idemKey != "" && !idemDone && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			errBody, status := errorResponseFor(err)
+			h.finishIdem(reqID, idemKey, errBody, status, "application/json", &idemDone)
+		}
 		h.writeCompleteError(w, key, reqID, body.Model, cand, events, err, start)
 		return
 	}
@@ -238,6 +288,15 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	})
 
 	w.Header().Set("Content-Type", "application/json")
+	// Responses over the idempotency cap are served but not stored; flag it so
+	// the client knows a resend will re-execute.
+	if idemKey != "" {
+		if len(res.Body) <= idemMaxBody {
+			h.finishIdem(reqID, idemKey, res.Body, http.StatusOK, "application/json", &idemDone)
+		} else {
+			w.Header().Set("X-Idempotency", "skipped")
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(res.Body)
 }
@@ -338,16 +397,21 @@ func (h *Handler) writeCompleteError(w http.ResponseWriter, key store.APIKey, re
 	// already touched (mid-request open -> 'failed'), and one where nothing was
 	// reached (all skipped -> 'error', cost 0).
 	if errors.Is(err, errCircuitOpen) || errors.Is(err, errCircuitOpenMid) {
-		status := "error"
-		if errors.Is(err, errCircuitOpenMid) {
-			status = "failed"
-		}
-		h.record(key, reqID, alias, store.RequestRow{
-			ProviderID: cand.Provider.ID, UpstreamModel: cand.Target.UpstreamModel,
-			HTTPStatus: http.StatusServiceUnavailable, Status: status, ErrorCode: "circuit_open",
+		row := store.RequestRow{
+			HTTPStatus: http.StatusServiceUnavailable, Status: "error", ErrorCode: "circuit_open",
 			RetryCount: len(events), RetryEvents: events,
 			TotalMs: elapsedMs(start, h.now()), CreatedAt: start,
-		})
+		}
+		if errors.Is(err, errCircuitOpenMid) {
+			// An attempt was made on this candidate before it opened: mark failed and
+			// attribute the row to it so usage stats reflect the touched provider.
+			row.Status = "failed"
+			row.ProviderID = cand.Provider.ID
+			row.UpstreamModel = cand.Target.UpstreamModel
+		}
+		// errCircuitOpen (all skipped): leave provider_id empty so a provider that
+		// was never contacted is not counted in per-provider usage dashboards.
+		h.record(key, reqID, alias, row)
 		writeCircuitOpen(w, []router.Candidate{cand})
 		return
 	}
@@ -386,6 +450,58 @@ func statusForErr(err error) (int, string) {
 		}
 	}
 	return http.StatusBadGateway, "upstream_error"
+}
+
+// errorResponseFor renders the body + status a failed non-stream request would
+// send, so it can be stored for idempotent replay of the same failure. It
+// mirrors writeCompleteError's mapping: a passthrough upstream 4xx keeps its own
+// status and body; everything else becomes a relaymeter_error envelope.
+func errorResponseFor(err error) ([]byte, int) {
+	var ue *provider.UpstreamError
+	if errors.As(err, &ue) && ue.Kind == provider.ErrUpstream4xx {
+		return nonEmptyJSON(ue.Body), ue.Status
+	}
+	status, code := statusForErr(err)
+	return jsonErrBody(status, code, "upstream request failed"), status
+}
+
+// jsonErrBody marshals the canonical OpenAI-style error envelope with the same
+// trailing newline writeJSON (json.Encoder) emits, so a stored failure body is
+// byte-identical to the live response.
+func jsonErrBody(_ int, code, msg string) []byte {
+	b, _ := json.Marshal(map[string]any{
+		"error": map[string]any{"message": msg, "type": "relaymeter_error", "code": code},
+	})
+	return append(b, '\n')
+}
+
+// finishIdem stores a completed response so a later same-X-Request-Id request
+// replays it. On a store error it logs and leaves the row running — the defer
+// in handleChat releases it so the next attempt re-executes rather than being
+// stuck behind a claim that was never completed.
+func (h *Handler) finishIdem(reqID, idemKey string, body []byte, status int, contentType string, done *bool) {
+	if err := h.Store.MarkIdempotencyDone(context.Background(), idemKey, body, status, contentType); err != nil {
+		h.Log.Error("mark idempotency done failed", "req", reqID, "idem", idemKey, "err", err)
+		return
+	}
+	*done = true
+}
+
+// orJSON returns ct, or application/json when ct is empty/unset.
+func orJSON(ct string) string {
+	if ct == "" {
+		return "application/json"
+	}
+	return ct
+}
+
+// writeIdemError writes a non-replayable idempotency rejection (a 409 for an
+// in-progress request). It is not recorded as a requests row: it is not a real
+// upstream call and must not appear in usage/billing.
+func writeIdemError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]any{"message": msg, "type": "relaymeter_error", "code": code},
+	})
 }
 
 // auth extracts and validates the bearer key. On failure it writes a 401 and

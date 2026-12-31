@@ -60,10 +60,13 @@ CREATE TABLE IF NOT EXISTS traces (
 );
 
 CREATE TABLE IF NOT EXISTS idempotency (
-    request_id TEXT PRIMARY KEY,
-    state      TEXT,                         -- running | done
-    result_ref TEXT,
-    created_at INTEGER
+    request_id   TEXT PRIMARY KEY,
+    state        TEXT,                       -- running | done
+    result_ref   TEXT,
+    result_body  BLOB,                       -- first response body, replayed verbatim (≤64KB)
+    http_status  INTEGER,                    -- first response status code (for replay)
+    content_type TEXT,                       -- first response content-type (for replay)
+    created_at   INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_requests_created    ON requests(created_at);

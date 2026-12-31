@@ -50,6 +50,9 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if err := s.migrate(ctx); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	if err := s.migrateIdempotency(ctx); err != nil {
+		return nil, fmt.Errorf("migrate idempotency: %w", err)
+	}
 	return s, nil
 }
 
@@ -111,6 +114,33 @@ SELECT alias,input_price,output_price,enabled FROM models`); err != nil {
 		return fmt.Errorf("rename models_new: %w", err)
 	}
 	return tx.Commit()
+}
+
+// migrateIdempotency adds the T3 replay columns to an idempotency table created
+// by an earlier milestone. Fresh databases already have them via 0001; older
+// ones get them here, guarded by columnExists so every startup is a no-op.
+func (s *Store) migrateIdempotency(ctx context.Context) error {
+	cols := []struct {
+		name, decl string
+	}{
+		{"result_body", "BLOB"},
+		{"http_status", "INTEGER"},
+		{"content_type", "TEXT"},
+	}
+	for _, c := range cols {
+		has, err := s.columnExists(ctx, "idempotency", c.name)
+		if err != nil {
+			return err
+		}
+		if has {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx,
+			fmt.Sprintf(`ALTER TABLE idempotency ADD COLUMN %s %s`, c.name, c.decl)); err != nil {
+			return fmt.Errorf("add idempotency.%s: %w", c.name, err)
+		}
+	}
+	return nil
 }
 
 // columnExists reports whether table has the given column.

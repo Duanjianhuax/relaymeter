@@ -10,8 +10,8 @@ English | [简体中文](README.zh-CN.md)
 > providers with weights (smooth weighted round-robin) and a standby (weight 0)
 > taken over on primary failure. Each API key has an RPM window and a daily
 > budget. Native Anthropic (Messages API) and DashScope adapters are in. Retries
-> with backoff and a per-provider circuit breaker are in (M3 part 1–2); trace
-> replay and metrics are next.
+> with backoff, a per-provider circuit breaker, and idempotent replay via
+> `X-Request-Id` are in (M3 part 1–3); trace replay and metrics are next.
 > Remaining gaps are in the [Roadmap](#roadmap) — nothing is left implicit.
 
 ## What works today
@@ -59,6 +59,18 @@ English | [简体中文](README.zh-CN.md)
   circuit_open` with `status = error`, `cost = 0`, no upstream call. If the
   breaker opens *mid-request* (an attempt already failed), the 503 is recorded
   `status = failed` — that row's upstream was touched.
+- **Idempotent replay (`X-Request-Id`).** A **non-stream** request that carries an
+  `X-Request-Id` header executes **at most once**: the first request runs and
+  its result is stored; a same-ID request that arrives while it is still running
+  gets `409 request_in_progress`; one that arrives after it finished gets `200`
+  with the **byte-identical** first response and `X-Idempotent-Replay: true`.
+  Replays and 409s are not real requests — they consume no RPM and are not
+  blocked by the daily budget. A failed first request is also replayed (same
+  status + body), never re-executed. **Scope limits:** streaming requests
+  (`stream: true`) never participate — SSE cannot be replayed; and a response
+  larger than **64 KB** is served but not stored (it returns `X-Idempotency:
+  skipped`, and a resend re-executes). A `running` key older than 60s is treated
+  as a crashed owner and reclaimed, so a process death never locks an ID forever.
 - **API-key auth.** Client keys are stored SHA-256 hashed — the plaintext is shown once
   at seed time and never persisted. Upstream provider keys are sealed at rest with
   AES-256-GCM.
@@ -115,6 +127,7 @@ English | [简体中文](README.zh-CN.md)
 | Tool / function calling | openai-type upstreams only — passthrough; anthropic / dashscope return `400 unsupported_parameter` |
 | Retry with backoff, attempt budget | ✅ implemented (M3 part 1) |
 | Circuit breaker (5 faults / 30s / 1 half-open probe) | ✅ implemented (M3 part 2) |
+| Idempotent replay (`X-Request-Id`, non-stream, ≤64KB) | ✅ implemented (M3 part 3) |
 | Trace replay, Prometheus metrics | Milestone 3 |
 | Web console (Vue 3) | Milestone 4 |
 | Admin API | not started — providers/keys are seeded from a YAML file |

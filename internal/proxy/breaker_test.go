@@ -131,11 +131,11 @@ func TestBreakerOpensAfterFiveFaults(t *testing.T) {
 			skipped = &rows[i]
 		}
 	}
-	if midReq == nil || midReq.HTTPStatus != 503 {
-		t.Fatalf("mid-request open should record status=failed, http=503: %+v", midReq)
+	if midReq == nil || midReq.HTTPStatus != 503 || midReq.ProviderID != "p" {
+		t.Fatalf("mid-request open should record status=failed, http=503, provider=p: %+v", midReq)
 	}
-	if skipped == nil || skipped.HTTPStatus != 503 || skipped.CostUSD != 0 {
-		t.Fatalf("all-skipped should record status=error, http=503, cost=0: %+v", skipped)
+	if skipped == nil || skipped.HTTPStatus != 503 || skipped.CostUSD != 0 || skipped.ProviderID != "" {
+		t.Fatalf("all-skipped should record status=error, http=503, cost=0, provider empty: %+v", skipped)
 	}
 }
 
@@ -351,6 +351,11 @@ func TestBreakerAllOpen503(t *testing.T) {
 	row := onlyRequest(t, h)
 	if row.Status != "error" || row.HTTPStatus != 503 || row.ErrorCode != "circuit_open" || row.CostUSD != 0 {
 		t.Fatalf("all-open rejection row wrong: %+v", row)
+	}
+	// Nothing was contacted, so the row must not name a provider (a per-provider
+	// usage dashboard would otherwise count a provider that was never hit).
+	if row.ProviderID != "" || row.UpstreamModel != "" {
+		t.Fatalf("all-skipped row must leave provider attribution empty: %+v", row)
 	}
 }
 

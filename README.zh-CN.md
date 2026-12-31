@@ -7,8 +7,8 @@
 > **当前状态：M2b 完成 —— 多上游路由 + 故障转移 + 按 Key 配额 + Anthropic / DashScope 适配器。**
 > 一个模型别名可由多个 provider 按权重服务（平滑加权轮询），并可用 `weight=0` 的备用 provider
 > 在主侧失败时接管；每个 API Key 有 RPM 窗口与每日预算；原生 Anthropic（Messages API）与
-> DashScope 适配器均已接入。带退避的重试与按 provider 熔断已就位（M3 第 1–2 部分）；
-> trace 回放与指标进入下一步。剩余缺口都在「路线图」里写明，不留隐含窟窿。
+> DashScope 适配器均已接入。带退避的重试、按 provider 熔断、以及基于 `X-Request-Id` 的幂等重放
+> 已就位（M3 第 1–3 部分）；trace 回放与指标进入下一步。剩余缺口都在「路线图」里写明，不留隐含窟窿。
 
 ## 已经能做什么
 
@@ -41,6 +41,13 @@
   若全部候选在发起前就已熔断，请求返回 `503 circuit_open`，落库 `status = error`、`cost = 0`，
   不触达上游；若熔断在**请求中途**打开（已尝试过一次且失败），同样 503，但落库 `status = failed`
   ——这一行的上游已经被碰过。
+- **幂等重放（`X-Request-Id`）。** 带 `X-Request-Id` 的**非流式**请求最多真正执行一次：
+  首个请求正常执行并存下结果；同 ID 的请求若在它仍在跑时到达 → `409 request_in_progress`；
+  若在它跑完后到达 → `200`，返回**逐字节相同**的首次响应，并带 `X-Idempotent-Replay: true`。
+  重放和 409 都不是真实请求——不占 RPM、也不受日预算阻挡。首次失败的请求同样可重放
+  （相同状态码 + body），不会重新打上游。**边界：** 流式请求（`stream: true`）不参与幂等
+  ——SSE 无法重放；响应体超过 **64KB** 时不存、不重放（返回 `X-Idempotency: skipped`，重发会真的再执行）。
+  超过 60s 的 `running` 记录视为所属进程崩溃，可被重新抢占，进程崩溃不会永久锁死某个 ID。
 - **API Key 鉴权。** 客户端 key 以 SHA-256 哈希存储，明文仅在种子时刻展示一次；
   上游 provider key 用 AES-256-GCM 加密落库。
 - **计量。** 每个请求算出 `prompt_tokens`、`completion_tokens`、`cost_usd`（6 位小数），
@@ -83,6 +90,7 @@
 | Tool / function calling | 仅 openai 型上游透传；anthropic / dashscope 返回 `400 unsupported_parameter` |
 | 带退避的重试、尝试总预算 | ✅ 已实现（M3 第 1 部分） |
 | 熔断（5 次故障 / 30s / 半开探测 1 个） | ✅ 已实现（M3 第 2 部分） |
+| 幂等重放（`X-Request-Id`，非流式，≤64KB） | ✅ 已实现（M3 第 3 部分） |
 | Trace 回放、Prometheus 指标 | M3 |
 | Web 控制台（Vue 3） | M4 |
 | Admin API | 未开始 —— provider/密钥目前用 YAML 种子文件写入 |
