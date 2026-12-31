@@ -9,8 +9,9 @@ English | [简体中文](README.zh-CN.md)
 > Anthropic + DashScope adapters.** One model alias can be served by several
 > providers with weights (smooth weighted round-robin) and a standby (weight 0)
 > taken over on primary failure. Each API key has an RPM window and a daily
-> budget. Native Anthropic (Messages API) and DashScope adapters are in.
-> Retries-with-backoff and the remaining resilience work are next (M3).
+> budget. Native Anthropic (Messages API) and DashScope adapters are in. Retries
+> with backoff and a per-provider circuit breaker are in (M3 part 1–2); trace
+> replay and metrics are next.
 > Remaining gaps are in the [Roadmap](#roadmap) — nothing is left implicit.
 
 ## What works today
@@ -39,6 +40,25 @@ English | [简体中文](README.zh-CN.md)
   one client request into two upstream calls and can *worsen* the rate limiting.
   This is the classic retry-amplification trade-off, not a bug; configure standbys on
   distinct quotas if that matters.
+- **Retry with backoff.** One client request may make at most 3 upstream calls in
+  total (first try + retries + failover share one budget). A same-provider retry
+  backs off 200ms then 600ms (±20% jitter); a cross-provider failover does not
+  wait. Retry events are one per retry (3 attempts → 2 events).
+- **Per-provider circuit breaker.** Each provider has a breaker counting **faults
+  per attempt** (5xx / timeout / connection error, plus an upstream 401/403 — a
+  broken provider key). After **5** consecutive faults it opens for **30s** and
+  is dropped from the candidate list (other providers keep serving; it does not
+  reject the whole request). After the window a **half-open** state admits exactly
+  **one** probe: success closes, failure re-opens for another 30s. `429` and
+  non-auth `4xx` are **not** counted — they say nothing about upstream health.
+  An upstream **401/403 (broken provider credential) IS counted** as a fault but
+  is **never retried**: a wrong key would fail every retry identically, so after
+  5 such auth failures the breaker opens and the alias starts returning `503
+  circuit_open`. If you see that, check the provider's key, not the gateway.
+  If every candidate is open before any attempt, the request returns `503
+  circuit_open` with `status = error`, `cost = 0`, no upstream call. If the
+  breaker opens *mid-request* (an attempt already failed), the 503 is recorded
+  `status = failed` — that row's upstream was touched.
 - **API-key auth.** Client keys are stored SHA-256 hashed — the plaintext is shown once
   at seed time and never persisted. Upstream provider keys are sealed at rest with
   AES-256-GCM.
@@ -94,7 +114,7 @@ English | [简体中文](README.zh-CN.md)
 | DashScope adapter | ✅ implemented (M2b part 3) |
 | Tool / function calling | openai-type upstreams only — passthrough; anthropic / dashscope return `400 unsupported_parameter` |
 | Retry with backoff, attempt budget | ✅ implemented (M3 part 1) |
-| Circuit breaker | Milestone 3 |
+| Circuit breaker (5 faults / 30s / 1 half-open probe) | ✅ implemented (M3 part 2) |
 | Trace replay, Prometheus metrics | Milestone 3 |
 | Web console (Vue 3) | Milestone 4 |
 | Admin API | not started — providers/keys are seeded from a YAML file |

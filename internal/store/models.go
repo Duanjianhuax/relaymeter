@@ -92,7 +92,7 @@ type RetryEvent struct {
 	Provider  string `json:"provider"`
 	Error     string `json:"error"`
 	ElapsedMs int    `json:"elapsed_ms"`
-	Outcome   string `json:"outcome"` // failed | succeed
+	Outcome   string `json:"outcome"` // failed | ok
 }
 
 // TraceRow is the replayable per-request record. Previews are truncated;

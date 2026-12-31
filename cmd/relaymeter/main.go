@@ -92,7 +92,8 @@ func run() error {
 
 	rt := router.New(st)
 	limiter := quota.New(st, nil)
-	h := &proxy.Handler{Store: st, Router: rt, Sealer: sealer, Quota: limiter, Log: log}
+	breakers := proxy.NewBreakers(nil)
+	h := &proxy.Handler{Store: st, Router: rt, Sealer: sealer, Quota: limiter, Breakers: breakers, Log: log}
 
 	mux := http.NewServeMux()
 	h.Routes(mux)

@@ -114,6 +114,12 @@ type attemptFunc func(ctx context.Context, cand router.Candidate) error
 // It returns the last attempted candidate, the retry events (one per retry —
 // NOT per attempt — so 3 attempts yields 2 events), and the last error (nil on
 // success). retry_count downstream is therefore len(events).
+//
+// Breaker accounting (when h.Breakers is set) is reported per attempt, not per
+// request: a request that fails three times adds three to the streak. Only
+// breakerFault errors count toward opening; 429 and non-auth 4xx are neutral;
+// a success closes. If the active provider's breaker opens mid-request, the
+// loop stops hitting it and returns errCircuitOpen.
 func (h *Handler) runWithRetry(ctx context.Context, cands []router.Candidate, attempt attemptFunc) (router.Candidate, []store.RetryEvent, error) {
 	events := make([]store.RetryEvent, 0, maxAttempts-1)
 	var lastCand router.Candidate
@@ -127,6 +133,11 @@ func (h *Handler) runWithRetry(ctx context.Context, cands []router.Candidate, at
 			break // client went away; retrying would burn tokens for nothing
 		}
 		cand := cands[ci]
+		if h.Breakers != nil && !h.Breakers.Acquire(cand.Provider.ID) {
+			// This provider is open (or a half-open probe is in flight): skip it.
+			ci++
+			continue
+		}
 		if total > 0 && cand.Provider.ID == prevProvider {
 			h.sleep(backoffDelay(total - 1))
 		}
@@ -136,6 +147,9 @@ func (h *Handler) runWithRetry(ctx context.Context, cands []router.Candidate, at
 		lastCand = cand
 
 		if err == nil {
+			if h.Breakers != nil {
+				h.Breakers.MarkSuccess(cand.Provider.ID)
+			}
 			if total > 1 {
 				events = append(events, store.RetryEvent{
 					Attempt: len(events) + 1, Provider: cand.Provider.ID,
@@ -152,6 +166,19 @@ func (h *Handler) runWithRetry(ctx context.Context, cands []router.Candidate, at
 			})
 		}
 		h.Log.Warn("upstream attempt failed", "provider", cand.Provider.ID, "kind", errKindName(err))
+
+		if h.Breakers != nil {
+			if breakerFault(err) {
+				h.Breakers.MarkFailure(cand.Provider.ID)
+				if h.Breakers.Open(cand.Provider.ID) {
+					// The breaker opened on this attempt, after an upstream call
+					// already failed: report the distinct mid-request case.
+					return cand, events, errCircuitOpenMid
+				}
+			} else {
+				h.Breakers.MarkNeutral(cand.Provider.ID)
+			}
+		}
 
 		if !retryable(err) {
 			break
@@ -172,6 +199,13 @@ func (h *Handler) runWithRetry(ctx context.Context, cands []router.Candidate, at
 		if ci+1 < len(cands) {
 			ci++
 		}
+	}
+	if total == 0 {
+		// Every candidate was skipped by the breaker: either all were open by the
+		// time we tried, or a concurrent request had already taken the single
+		// half-open probe slot. Nothing was attempted, so signal circuit-open —
+		// returning a nil error here would hand callers a nil result to deref.
+		return router.Candidate{}, events, errCircuitOpen
 	}
 	return lastCand, events, lastErr
 }

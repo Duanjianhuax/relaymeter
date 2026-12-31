@@ -41,8 +41,19 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, key store
 		return err
 	})
 	if sess == nil {
+		if errors.Is(openErr, errCircuitOpen) || errors.Is(openErr, errCircuitOpenMid) {
+			// All skipped (nothing reached the upstream) -> 'error'; opened
+			// mid-request (an attempt already failed) -> 'failed'. Both 503.
+			status := "error"
+			if errors.Is(openErr, errCircuitOpenMid) {
+				status = "failed"
+			}
+			h.recordErr(key, reqID, alias, cand, events, http.StatusServiceUnavailable, status, "circuit_open", start)
+			writeCircuitOpen(w, []router.Candidate{cand})
+			return
+		}
 		status, code := statusForErr(openErr)
-		h.recordErr(key, reqID, alias, cand, events, status, code, start)
+		h.recordErr(key, reqID, alias, cand, events, status, "failed", code, start)
 		writeUpstreamError(w, openErr)
 		return
 	}

@@ -32,13 +32,14 @@ const previewLimit = 200
 
 // Handler serves the OpenAI-compatible data plane.
 type Handler struct {
-	Store  *store.Store
-	Router *router.Router
-	Sealer Sealer
-	Quota  *quota.Limiter // RPM + daily budget; nil disables enforcement (tests)
-	Log    *slog.Logger
-	Now    func() time.Time      // injectable for tests; defaults to time.Now
-	Sleep  func(d time.Duration) // injectable backoff; defaults to time.Sleep
+	Store    *store.Store
+	Router   *router.Router
+	Sealer   Sealer
+	Quota    *quota.Limiter // RPM + daily budget; nil disables enforcement (tests)
+	Breakers *Breakers      // per-provider circuit breakers; nil disables (tests)
+	Log      *slog.Logger
+	Now      func() time.Time      // injectable for tests; defaults to time.Now
+	Sleep    func(d time.Duration) // injectable backoff; defaults to time.Sleep
 }
 
 // now returns the current time via the injected clock or time.Now.
@@ -167,6 +168,31 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		cands = supported
 	}
 
+	// Circuit-breaker filter: drop candidates whose provider is currently open
+	// (or whose only half-open probe slot is taken). Done before the quota gate
+	// so a fully-broken alias doesn't consume RPM. If nothing survives, the
+	// request is a 503 without touching any upstream.
+	if h.Breakers != nil {
+		live := make([]router.Candidate, 0, len(cands))
+		open := make([]router.Candidate, 0, len(cands))
+		for _, c := range cands {
+			if h.Breakers.Available(c.Provider.ID) {
+				live = append(live, c)
+			} else {
+				open = append(open, c)
+			}
+		}
+		if len(live) == 0 {
+			h.record(key, reqID, body.Model, store.RequestRow{
+				HTTPStatus: http.StatusServiceUnavailable, Status: "error", ErrorCode: "circuit_open",
+				Stream: body.Stream, CreatedAt: start, TotalMs: elapsedMs(start, h.now()),
+			})
+			writeCircuitOpen(w, open)
+			return
+		}
+		cands = live
+	}
+
 	// Quota gate: RPM + daily budget per key. Reject before touching upstream.
 	if h.Quota != nil {
 		if err := h.Quota.Allow(r.Context(), key); err != nil {
@@ -260,6 +286,23 @@ func writeToolUnsupported(w http.ResponseWriter, cands []router.Candidate) {
 	})
 }
 
+// writeCircuitOpen writes the 503 returned when every candidate's breaker is
+// open, naming the providers that were skipped.
+func writeCircuitOpen(w http.ResponseWriter, open []router.Candidate) {
+	seen := map[string]bool{}
+	var ids []string
+	for _, c := range open {
+		if !seen[c.Provider.ID] {
+			seen[c.Provider.ID] = true
+			ids = append(ids, c.Provider.ID)
+		}
+	}
+	msg := fmt.Sprintf("all candidate providers are circuit-open (skipped: %s); retry later", strings.Join(ids, ", "))
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"error": map[string]any{"message": msg, "type": "relaymeter_error", "code": "circuit_open"},
+	})
+}
+
 // completeWithFailover runs the non-stream request through the retry/failover
 // loop and returns the successful result (or the last error). Retry events are
 // one per retry, so retry_count == len(events).
@@ -290,6 +333,24 @@ func (h *Handler) completeWithFailover(r *http.Request, alias string, raw []byte
 // error: 429 → 429 (client should back off), 4xx → its code, 5xx → 502, timeout
 // → 504.
 func (h *Handler) writeCompleteError(w http.ResponseWriter, key store.APIKey, reqID, alias string, cand router.Candidate, events []store.RetryEvent, err error, start time.Time) {
+	// A circuit-open rejection is reported to the client as 503. Two cases share
+	// the wire response but differ in attribution: one where an upstream was
+	// already touched (mid-request open -> 'failed'), and one where nothing was
+	// reached (all skipped -> 'error', cost 0).
+	if errors.Is(err, errCircuitOpen) || errors.Is(err, errCircuitOpenMid) {
+		status := "error"
+		if errors.Is(err, errCircuitOpenMid) {
+			status = "failed"
+		}
+		h.record(key, reqID, alias, store.RequestRow{
+			ProviderID: cand.Provider.ID, UpstreamModel: cand.Target.UpstreamModel,
+			HTTPStatus: http.StatusServiceUnavailable, Status: status, ErrorCode: "circuit_open",
+			RetryCount: len(events), RetryEvents: events,
+			TotalMs: elapsedMs(start, h.now()), CreatedAt: start,
+		})
+		writeCircuitOpen(w, []router.Candidate{cand})
+		return
+	}
 	status, code := statusForErr(err)
 	var ue *provider.UpstreamError
 	if errors.As(err, &ue) && ue.Kind == provider.ErrUpstream4xx {
@@ -362,12 +423,12 @@ func (h *Handler) record(key store.APIKey, reqID, alias string, row store.Reques
 	}
 }
 
-func (h *Handler) recordErr(key store.APIKey, reqID, alias string, cand router.Candidate, events []store.RetryEvent, httpStatus int, code string, start time.Time) {
+func (h *Handler) recordErr(key store.APIKey, reqID, alias string, cand router.Candidate, events []store.RetryEvent, httpStatus int, status, code string, start time.Time) {
 	h.record(key, reqID, alias, store.RequestRow{
 		ProviderID:    cand.Provider.ID,
 		UpstreamModel: cand.Target.UpstreamModel,
 		HTTPStatus:    httpStatus,
-		Status:        "failed",
+		Status:        status,
 		Stream:        true,
 		ErrorCode:     code,
 		RetryCount:    len(events),
