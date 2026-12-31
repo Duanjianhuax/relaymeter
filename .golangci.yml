@@ -1,0 +1,32 @@
+# golangci-lint configuration — relaymeter
+#
+# Baseline (M4 close-out commit): d7fbfb6ad8ba8e72f6c2e75cc6a1baf28ada6d0b
+#
+# Lint is a GATE on new code only, not a cleanup of the existing tree.
+# CI and local runs must use the identical gate command:
+#
+#   golangci-lint run --new-from-rev=d7fbfb6ad8ba8e72f6c2e75cc6a1baf28ada6d0b ./...
+#
+# Pre-existing issues at the baseline are recorded in docs/lint.md and are
+# intentionally left alone here (cleanup is M6). Only issues introduced AFTER
+# the baseline fail the gate.
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - govet
+    - errcheck
+    - staticcheck
+    - ineffassign
+    - unused
+    - gocritic
+    - revive
+    - misspell
+    - bodyclose
+    - sqlclosecheck
+    - rowserrcheck
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
